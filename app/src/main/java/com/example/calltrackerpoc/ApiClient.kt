@@ -239,6 +239,75 @@ object ApiClient {
     fun getDeviceId(context: Context): String? =
         prefs(context).getString("device_id", null)
 
+    /** A call the server still wants audio for, rebuilt from the server's copy. */
+    data class PendingRecording(val clientCallId: String, val call: CallEntry)
+
+    // Lists this agent's recent calls (last 7 days) that still have no recording.
+    // Read-only. Entries with no start time can't be matched, so they are skipped.
+    suspend fun pendingRecordings(context: Context): Result<List<PendingRecording>> =
+        withContext(Dispatchers.IO) {
+            try {
+                val token = getToken(context) ?: return@withContext Result.failure(Exception("Not logged in"))
+                val request = Request.Builder()
+                    .url("$BASE_URL/recordings/pending")
+                    .addHeader("Authorization", "Bearer $token")
+                    .get()
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    val text = response.body?.string().orEmpty()
+                    if (response.code == 401) {
+                        onUnauthorized(context)
+                        return@withContext Result.failure(UnauthorizedException())
+                    }
+                    if (!response.isSuccessful)
+                        return@withContext Result.failure(Exception("Pending recordings failed (${response.code})"))
+
+                    val arr = JSONArray(text)
+                    val list = (0 until arr.length()).mapNotNull { i ->
+                        val o = arr.getJSONObject(i)
+                        val cid = o.getString("client_call_id")
+                        val startedAt = parseServerTime(o.optStringOrNull("started_at"))
+                            ?: return@mapNotNull null
+                        PendingRecording(
+                            clientCallId = cid,
+                            call = CallEntry(
+                                id = cid.toLongOrNull() ?: 0L,
+                                number = o.optStringOrNull("phone_number").orEmpty(),
+                                name = o.optStringOrNull("contact_name")?.takeIf { it.isNotBlank() },
+                                type = "Other",  // not used for matching
+                                startedAt = startedAt,
+                                durationSec = o.optLong("duration_sec", 0L),
+                                simId = null,
+                            ),
+                        )
+                    }
+                    Result.success(list)
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    // JSON null comes back from optString as the text "null", so check explicitly.
+    private fun JSONObject.optStringOrNull(key: String): String? =
+        if (isNull(key)) null else optString(key)
+
+    // Server times are ISO-8601, e.g. "2026-10-23T10:15:00Z" or "...+05:30".
+    // A time without an offset is treated as UTC. Returns epoch millis, or null.
+    private fun parseServerTime(s: String?): Long? {
+        if (s.isNullOrBlank()) return null
+        return try {
+            java.time.OffsetDateTime.parse(s).toInstant().toEpochMilli()
+        } catch (e: java.time.format.DateTimeParseException) {
+            try {
+                java.time.LocalDateTime.parse(s).toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
+            } catch (e2: java.time.format.DateTimeParseException) {
+                null
+            }
+        }
+    }
+
     // Uploads one recording file for a given call.
     suspend fun uploadRecording(
         context: Context,

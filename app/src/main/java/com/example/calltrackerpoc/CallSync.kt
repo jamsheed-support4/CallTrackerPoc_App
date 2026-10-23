@@ -109,4 +109,50 @@ object CallSync {
         }
         return Result.success(total)
     }
+
+    data class RetryStats(val pending: Int, val matched: Int, val uploaded: Int)
+
+    /**
+     * Safety net for recordings the per-page step missed (file not saved yet, or
+     * upload failed). Asks the server which recent calls still lack audio, scans
+     * the recording folders once, and uploads any match.
+     *
+     * Runs every cycle, separate from the call marker: it never reads or moves
+     * last_synced_id and never throws (except cancellation), so a missing or
+     * failed recording can't block call syncing. The server stops listing a
+     * call once its recording uploads, which ends the retries for that call.
+     */
+    suspend fun retryPendingRecordings(context: Context, deviceId: String): RetryStats {
+        try {
+            // Without file access no recording can be found, so don't ask the server.
+            if (!hasAllFilesAccess(context)) return RetryStats(0, 0, 0)
+
+            val pending = ApiClient.pendingRecordings(context).getOrElse {
+                Log.w(TAG, "Recording retry: couldn't fetch pending list: ${it.message}")
+                return RetryStats(0, 0, 0)
+            }
+            if (pending.isEmpty()) return RetryStats(0, 0, 0)
+
+            // One fresh folder scan per cycle, shared by all pending calls.
+            val matches = withContext(Dispatchers.IO) {
+                val files = RecordingFinder.listRecordings()
+                pending.mapNotNull { p -> RecordingFinder.match(p.call, files)?.let { p to it } }
+            }
+
+            var uploaded = 0
+            for ((p, file) in matches) {
+                ApiClient.uploadRecording(context, deviceId, p.clientCallId, file).fold(
+                    onSuccess = { uploaded++ },
+                    onFailure = { Log.w(TAG, "Recording retry: upload failed for ${p.clientCallId}: ${it.message}") },
+                )
+            }
+            Log.i(TAG, "Recording retry: pending=${pending.size}, matched=${matches.size}, uploaded=$uploaded")
+            return RetryStats(pending.size, matches.size, uploaded)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Recording retry failed: $e")
+            return RetryStats(0, 0, 0)
+        }
+    }
 }

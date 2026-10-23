@@ -58,6 +58,11 @@ class SyncWorker(
                     }
                 }
             }
+
+            // Retry recordings the server still lacks (also on cycles with no new
+            // calls). Never throws and never touches the watermark or the result.
+            CallSync.retryPendingRecordings(ctx, devId)
+
             syncResult.exceptionOrNull()?.let { return onError(ctx, "sync", it) }
             Result.success()
         } catch (e: Exception) {

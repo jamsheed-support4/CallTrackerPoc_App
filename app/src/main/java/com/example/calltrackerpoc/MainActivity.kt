@@ -235,9 +235,15 @@ fun PocScreen(resumeTick: Int) {
                                     if (up.isSuccess) uploaded++
                                 }
                             }
+
+                            // Safety net: retry recordings the server still lacks.
+                            // Never throws; doesn't affect the watermark.
+                            val retry = CallSync.retryPendingRecordings(context, devId)
+                            uploaded += retry.uploaded
+
                             result.fold(
                                 onSuccess = { total ->
-                                    syncMsg = if (total == 0) "Up to date — no new calls ✓"
+                                    syncMsg = if (total == 0 && uploaded == 0) "Up to date — no new calls ✓"
                                     else "Synced $total calls, uploaded $uploaded recordings ✓"
                                 },
                                 onFailure = {
