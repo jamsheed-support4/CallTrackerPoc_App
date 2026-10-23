@@ -24,6 +24,9 @@ class SyncWorker(
         }
 
         return try {
+            // First run ever: start from now, don't upload the existing call history.
+            CallSync.ensureBaseline(ctx)
+
             // Ensure device is registered.
             var deviceId = ApiClient.getDeviceId(ctx)
             if (deviceId == null) {
@@ -36,24 +39,20 @@ class SyncWorker(
                 deviceId = reg.getOrNull() ?: return onError(ctx, "register", reg.exceptionOrNull())
             }
 
-            val lastId = ApiClient.getLastSyncedId(ctx)
-            val calls = CallLogReader.read(ctx, limit = CallLogReader.DEFAULT_LIMIT, afterId = lastId)
-            if (calls.isEmpty()) return Result.success()   // nothing new, done
-
-            val syncResult = ApiClient.syncCalls(ctx, deviceId, userId, calls)
-            val needIds = syncResult.getOrNull() ?: return onError(ctx, "sync", syncResult.exceptionOrNull())
-
-            if (hasAllFilesAccess(ctx)) {
-                val files = RecordingFinder.listRecordings()
-                for (call in calls) {
-                    if (call.id.toString() !in needIds) continue
-                    val recFile = RecordingFinder.match(call, files) ?: continue
-                    ApiClient.uploadRecording(ctx, deviceId, call.id.toString(), recFile)
+            // Syncs every new call page by page (oldest _ID first); the watermark
+            // advances after each successful page, so a backlog is never skipped.
+            val devId: String = deviceId
+            val syncResult = CallSync.syncPending(ctx, devId, userId) { calls, needIds ->
+                if (hasAllFilesAccess(ctx)) {
+                    val files = RecordingFinder.listRecordings()
+                    for (call in calls) {
+                        if (call.id.toString() !in needIds) continue
+                        val recFile = RecordingFinder.match(call, files) ?: continue
+                        ApiClient.uploadRecording(ctx, devId, call.id.toString(), recFile)
+                    }
                 }
             }
-
-            // Save watermark only after a successful sync.
-            ApiClient.saveLastSyncedId(ctx, calls.maxOf { it.id })
+            syncResult.exceptionOrNull()?.let { return onError(ctx, "sync", it) }
             Result.success()
         } catch (e: Exception) {
             onError(ctx, "worker", e)

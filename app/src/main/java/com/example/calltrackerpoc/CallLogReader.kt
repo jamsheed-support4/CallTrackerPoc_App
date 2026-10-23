@@ -1,6 +1,7 @@
 package com.example.calltrackerpoc
 
 import android.content.Context
+import android.database.Cursor
 import android.provider.CallLog
 
 /** One row from the phone's call history. */
@@ -15,23 +16,56 @@ data class CallEntry(
 )
 
 object CallLogReader {
-    const val DEFAULT_LIMIT = 20   // one limit used everywhere (safety cap) // TESTING — set back to 200 for real use
+    // Sync page size, and how many calls the on-screen list shows. Sync reads in
+    // pages of this size until caught up, so it never drops calls.
+    const val DEFAULT_LIMIT = 200
+
+    private val projection = arrayOf(
+        CallLog.Calls._ID,
+        CallLog.Calls.NUMBER,
+        CallLog.Calls.CACHED_NAME,
+        CallLog.Calls.TYPE,
+        CallLog.Calls.DATE,
+        CallLog.Calls.DURATION,
+        CallLog.Calls.PHONE_ACCOUNT_ID,
+    )
 
     /**
-     * Reads calls newer than [afterId] (by CallLog._ID), newest first, capped at [limit].
-     * Pass afterId = 0 to read the most recent calls regardless (first sync / safety).
+     * For SYNC: the next page of calls with _ID > [afterId], oldest _ID first,
+     * at most [limit]. Read and marked by the same column (_ID), so the last
+     * entry's id is a safe watermark: everything up to it has been read.
+     */
+    fun readPageAfterId(context: Context, afterId: Long, limit: Int = DEFAULT_LIMIT): List<CallEntry> {
+        val result = mutableListOf<CallEntry>()
+        context.contentResolver.query(
+            CallLog.Calls.CONTENT_URI,
+            projection,
+            "${CallLog.Calls._ID} > ?",
+            arrayOf(afterId.toString()),
+            "${CallLog.Calls._ID} ASC",
+        )?.use { c -> readRows(c, limit, result) }
+        return result
+    }
+
+    /** Highest _ID currently in the call log, or 0 if the log is empty. */
+    fun maxId(context: Context): Long {
+        context.contentResolver.query(
+            CallLog.Calls.CONTENT_URI,
+            arrayOf(CallLog.Calls._ID),
+            null,
+            null,
+            "${CallLog.Calls._ID} DESC",
+        )?.use { c ->
+            if (c.moveToFirst()) return c.getLong(c.getColumnIndexOrThrow(CallLog.Calls._ID))
+        }
+        return 0L
+    }
+
+    /**
+     * For DISPLAY only (the on-screen list): calls newer than [afterId], newest
+     * first by date, capped at [limit]. Not used by sync.
      */
     fun read(context: Context, limit: Int = DEFAULT_LIMIT, afterId: Long = 0L): List<CallEntry> {
-        val projection = arrayOf(
-            CallLog.Calls._ID,
-            CallLog.Calls.NUMBER,
-            CallLog.Calls.CACHED_NAME,
-            CallLog.Calls.TYPE,
-            CallLog.Calls.DATE,
-            CallLog.Calls.DURATION,
-            CallLog.Calls.PHONE_ACCOUNT_ID,
-        )
-
         // Only fetch calls with _ID greater than the last one we synced.
         val selection = if (afterId > 0) "${CallLog.Calls._ID} > ?" else null
         val selectionArgs = if (afterId > 0) arrayOf(afterId.toString()) else null
@@ -44,28 +78,30 @@ object CallLogReader {
             selection,
             selectionArgs,
             "${CallLog.Calls.DATE} DESC",
-        )?.use { c ->
-            val idCol = c.getColumnIndexOrThrow(CallLog.Calls._ID)
-            val numberCol = c.getColumnIndexOrThrow(CallLog.Calls.NUMBER)
-            val nameCol = c.getColumnIndexOrThrow(CallLog.Calls.CACHED_NAME)
-            val typeCol = c.getColumnIndexOrThrow(CallLog.Calls.TYPE)
-            val dateCol = c.getColumnIndexOrThrow(CallLog.Calls.DATE)
-            val durationCol = c.getColumnIndexOrThrow(CallLog.Calls.DURATION)
-            val simCol = c.getColumnIndexOrThrow(CallLog.Calls.PHONE_ACCOUNT_ID)
-
-            while (c.moveToNext() && result.size < limit) {
-                result += CallEntry(
-                    id = c.getLong(idCol),
-                    number = c.getString(numberCol).orEmpty(),
-                    name = c.getString(nameCol)?.takeIf { it.isNotBlank() },
-                    type = typeLabel(c.getInt(typeCol)),
-                    startedAt = c.getLong(dateCol),
-                    durationSec = c.getLong(durationCol),
-                    simId = c.getString(simCol),
-                )
-            }
-        }
+        )?.use { c -> readRows(c, limit, result) }
         return result
+    }
+
+    private fun readRows(c: Cursor, limit: Int, result: MutableList<CallEntry>) {
+        val idCol = c.getColumnIndexOrThrow(CallLog.Calls._ID)
+        val numberCol = c.getColumnIndexOrThrow(CallLog.Calls.NUMBER)
+        val nameCol = c.getColumnIndexOrThrow(CallLog.Calls.CACHED_NAME)
+        val typeCol = c.getColumnIndexOrThrow(CallLog.Calls.TYPE)
+        val dateCol = c.getColumnIndexOrThrow(CallLog.Calls.DATE)
+        val durationCol = c.getColumnIndexOrThrow(CallLog.Calls.DURATION)
+        val simCol = c.getColumnIndexOrThrow(CallLog.Calls.PHONE_ACCOUNT_ID)
+
+        while (result.size < limit && c.moveToNext()) {
+            result += CallEntry(
+                id = c.getLong(idCol),
+                number = c.getString(numberCol).orEmpty(),
+                name = c.getString(nameCol)?.takeIf { it.isNotBlank() },
+                type = typeLabel(c.getInt(typeCol)),
+                startedAt = c.getLong(dateCol),
+                durationSec = c.getLong(durationCol),
+                simId = c.getString(simCol),
+            )
+        }
     }
 
     private fun typeLabel(type: Int): String = when (type) {

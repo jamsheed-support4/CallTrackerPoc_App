@@ -206,43 +206,47 @@ fun PocScreen(resumeTick: Int) {
                                 )
                             }
 
-                            val lastId = ApiClient.getLastSyncedId(context)
-                            val callsToSend = try {
-                                withContext(Dispatchers.IO) {
-                                    CallLogReader.read(
-                                        context,
-                                        limit = CallLogReader.DEFAULT_LIMIT,
-                                        afterId = lastId,
-                                    )
-                                }
+                            // First run ever: start from now, don't upload the existing call history.
+                            val baselined = try {
+                                CallSync.ensureBaseline(context)
                             } catch (e: SecurityException) {
-                                // Permission revoked since the button was enabled.
                                 hasCallLog = false
                                 syncMsg = "Call log permission needed"
                                 return@launch
                             }
-                            if (callsToSend.isEmpty()) {
-                                syncMsg = "Up to date — no new calls ✓"
+                            if (baselined) {
+                                syncMsg = "Sync started — only calls from now on will be sent ✓"
                                 return@launch
                             }
-                            val result = ApiClient.syncCalls(context, deviceId!!, userId, callsToSend)
+
+                            // Syncs every new call page by page (oldest _ID first); the
+                            // watermark advances after each successful page.
+                            val devId: String = deviceId!!
+                            var uploaded = 0
+                            val result = CallSync.syncPending(context, devId, userId) { callsToSend, needIds ->
+                                syncMsg = "Synced ${callsToSend.size} calls, uploading ${needIds.size} recordings…"
+                                val files = withContext(Dispatchers.IO) { RecordingFinder.listRecordings() }
+                                for (call in callsToSend) {
+                                    if (call.id.toString() !in needIds) continue
+                                    val recFile = withContext(Dispatchers.IO) { RecordingFinder.match(call, files) } ?: continue
+                                    val up = ApiClient.uploadRecording(context, devId, call.id.toString(), recFile)
+                                    if (up.isSuccess) uploaded++
+                                }
+                            }
                             result.fold(
-                                onSuccess = { needIds ->
-                                    syncMsg = "Synced ${callsToSend.size} calls, uploading ${needIds.size} recordings…"
-                                    val files = withContext(Dispatchers.IO) { RecordingFinder.listRecordings() }
-                                    var uploaded = 0
-                                    for (call in callsToSend) {
-                                        if (call.id.toString() !in needIds) continue
-                                        val recFile = withContext(Dispatchers.IO) { RecordingFinder.match(call, files) } ?: continue
-                                        val up = ApiClient.uploadRecording(context, deviceId!!, call.id.toString(), recFile)
-                                        if (up.isSuccess) uploaded++
-                                    }
-                                    // Save the highest call ID so next sync only reads newer ones.
-                                    val maxId = callsToSend.maxOf { it.id }
-                                    ApiClient.saveLastSyncedId(context, maxId)
-                                    syncMsg = "Synced ${callsToSend.size} calls, uploaded $uploaded recordings ✓"
+                                onSuccess = { total ->
+                                    syncMsg = if (total == 0) "Up to date — no new calls ✓"
+                                    else "Synced $total calls, uploaded $uploaded recordings ✓"
                                 },
-                                onFailure = { syncMsg = "Sync failed: ${it.message}" },
+                                onFailure = {
+                                    if (it is SecurityException) {
+                                        // Permission revoked since the button was enabled.
+                                        hasCallLog = false
+                                        syncMsg = "Call log permission needed"
+                                    } else {
+                                        syncMsg = "Sync failed: ${it.message}"
+                                    }
+                                },
                             )
                         } finally {
                             isSyncing = false

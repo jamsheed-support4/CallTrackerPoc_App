@@ -46,8 +46,16 @@ object ApiClient {
     fun getUserId(context: Context): String? =
         prefs(context).getString("user_id", null)
 
+    // Wipes everything except the last_synced_id watermark, so a later login
+    // resumes where sync left off instead of re-baselining and skipping calls.
     fun clear(context: Context) {
-        prefs(context).edit().clear().apply()
+        val p = prefs(context)
+        val hasMarker = p.contains("last_synced_id")
+        val marker = p.getLong("last_synced_id", 0L)
+        p.edit().apply {
+            clear()
+            if (hasMarker) putLong("last_synced_id", marker)
+        }.apply()
     }
 
     // --- session expiry (server answered 401 on an authenticated request) ---
@@ -273,6 +281,11 @@ object ApiClient {
             Result.failure(e)
         }
     }
+
+    // True once the watermark has ever been written (first-run baseline or a sync).
+    // Lets us tell "never initialised" apart from a stored value.
+    fun hasLastSyncedId(context: Context): Boolean =
+        prefs(context).contains("last_synced_id")
 
     fun getLastSyncedId(context: Context): Long =
         prefs(context).getLong("last_synced_id", 0L)
