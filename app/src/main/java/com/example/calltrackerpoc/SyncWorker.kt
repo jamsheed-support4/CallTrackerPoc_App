@@ -1,0 +1,86 @@
+package com.example.calltrackerpoc
+
+import android.content.Context
+import android.util.Log
+import androidx.work.CoroutineWorker
+import androidx.work.WorkerParameters
+
+class SyncWorker(
+    context: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(context, params) {
+
+    override suspend fun doWork(): Result {
+        val ctx = applicationContext
+
+        // Must be logged in, else nothing to do.
+        val token = ApiClient.getToken(ctx) ?: return Result.success()
+        val userId = ApiClient.getUserId(ctx) ?: return Result.success()
+
+        // Report in every cycle, even with no new calls. Best-effort only:
+        // a failure is logged and never affects the sync or the watermark.
+        ApiClient.heartbeat(ctx).onFailure { e ->
+            Log.w("SyncWorker", "Heartbeat failed: ${e.message}")
+        }
+
+        return try {
+            // Ensure device is registered.
+            var deviceId = ApiClient.getDeviceId(ctx)
+            if (deviceId == null) {
+                val reg = ApiClient.registerDevice(
+                    ctx,
+                    brand = android.os.Build.MANUFACTURER,
+                    model = android.os.Build.MODEL,
+                    androidVersion = android.os.Build.VERSION.RELEASE,
+                )
+                deviceId = reg.getOrNull() ?: return onError(ctx, "register", reg.exceptionOrNull())
+            }
+
+            val lastId = ApiClient.getLastSyncedId(ctx)
+            val calls = CallLogReader.read(ctx, limit = CallLogReader.DEFAULT_LIMIT, afterId = lastId)
+            if (calls.isEmpty()) return Result.success()   // nothing new, done
+
+            val syncResult = ApiClient.syncCalls(ctx, deviceId, userId, calls)
+            val needIds = syncResult.getOrNull() ?: return onError(ctx, "sync", syncResult.exceptionOrNull())
+
+            if (hasAllFilesAccess(ctx)) {
+                val files = RecordingFinder.listRecordings()
+                for (call in calls) {
+                    if (call.id.toString() !in needIds) continue
+                    val recFile = RecordingFinder.match(call, files) ?: continue
+                    ApiClient.uploadRecording(ctx, deviceId, call.id.toString(), recFile)
+                }
+            }
+
+            // Save watermark only after a successful sync.
+            ApiClient.saveLastSyncedId(ctx, calls.maxOf { it.id })
+            Result.success()
+        } catch (e: Exception) {
+            onError(ctx, "worker", e)
+        }
+    }
+
+    /**
+     * Permanent errors (permission revoked, 401, token gone) won't fix themselves
+     * by retrying, so stop this run. The periodic schedule still fires next cycle,
+     * so it recovers on its own once the user re-grants permission or logs in again.
+     * A 401 already clears the session and flips the UI to login (ApiClient.sessionExpired).
+     * Everything else (no network, timeout, 5xx, Render cold start) is retried.
+     */
+    private fun onError(ctx: Context, step: String, e: Throwable?): Result {
+        val permanent = e is SecurityException ||
+            e is ApiClient.UnauthorizedException ||
+            ApiClient.getToken(ctx) == null
+        return if (permanent) {
+            Log.e(TAG, "Permanent failure at $step, not retrying: $e")
+            Result.failure()
+        } else {
+            Log.w(TAG, "Transient failure at $step, will retry: $e")
+            Result.retry()
+        }
+    }
+
+    private companion object {
+        const val TAG = "SyncWorker"
+    }
+}

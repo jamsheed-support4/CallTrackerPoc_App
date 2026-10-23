@@ -1,0 +1,335 @@
+package com.example.calltrackerpoc
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.layout.Row
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.collectAsState
+
+class MainActivity : ComponentActivity() {
+
+    // Bumped every time the app comes back to the screen (e.g. after granting
+    // file access in Settings), so the list reloads.
+    private val resumeTick = mutableIntStateOf(0)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme {
+                var loggedIn by remember {
+                    mutableStateOf(ApiClient.getToken(this@MainActivity) != null)
+                }
+                // A 401 anywhere (incl. background sync) clears the token; drop to login.
+                val sessionExpired by ApiClient.sessionExpired.collectAsState()
+                LaunchedEffect(sessionExpired, resumeTick.intValue) {
+                    if (ApiClient.getToken(this@MainActivity) == null) loggedIn = false
+                }
+                if (loggedIn) {
+                    SyncScheduler.start(this@MainActivity)
+                    PocScreen(resumeTick.intValue)
+                } else {
+                    LoginScreen(onLoggedIn = { loggedIn = true })
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumeTick.intValue++
+    }
+}
+
+data class CallRow(val call: CallEntry, val recording: File?)
+
+@Composable
+fun PocScreen(resumeTick: Int) {
+    val context = LocalContext.current
+
+    var hasCallLog by remember { mutableStateOf(hasCallLogPermission(context)) }
+    var hasFiles by remember { mutableStateOf(hasAllFilesAccess(context)) }
+    var rows by remember { mutableStateOf(emptyList<CallRow>()) }
+    var folders by remember { mutableStateOf(emptyList<File>()) }
+    var manualRefresh by remember { mutableIntStateOf(0) }
+
+    val callLogLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> hasCallLog = granted }
+
+    val legacyStorageLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> hasFiles = granted }
+
+    // Re-check permissions whenever the app comes back to the foreground.
+    LaunchedEffect(resumeTick) {
+        hasCallLog = hasCallLogPermission(context)
+        hasFiles = hasAllFilesAccess(context)
+    }
+
+    // Load calls + match recordings (off the main thread).
+    LaunchedEffect(resumeTick, hasCallLog, hasFiles, manualRefresh) {
+        if (!hasCallLog) {
+            rows = emptyList()   // don't keep showing calls once permission is gone
+            return@LaunchedEffect
+        }
+        val (loadedRows, foundFolders) = try {
+            withContext(Dispatchers.IO) {
+                val calls = CallLogReader.read(context)
+                val files = if (hasFiles) RecordingFinder.listRecordings() else emptyList()
+                val found = if (hasFiles) RecordingFinder.foldersFound() else emptyList()
+                calls.map { CallRow(it, RecordingFinder.match(it, files)) } to found
+            }
+        } catch (e: SecurityException) {
+            // Permission revoked after the check: fall back to the "Allow call log access" state.
+            hasCallLog = false
+            rows = emptyList()
+            return@LaunchedEffect
+        }
+        rows = loadedRows
+        folders = foundFolders
+    }
+
+    Scaffold { padding ->
+        Column(
+            modifier = Modifier
+                .padding(padding)
+                .padding(16.dp)
+                .fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "Call Tracker POC",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+            )
+
+            if (!hasCallLog) {
+                Button(onClick = { callLogLauncher.launch(Manifest.permission.READ_CALL_LOG) }) {
+                    Text("Allow call log access")
+                }
+            }
+
+            if (!hasFiles) {
+                Button(onClick = {
+                    requestFilesAccess(context) {
+                        legacyStorageLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    }
+                }) {
+                    Text("Allow file access (for recordings)")
+                }
+            } else {
+                val rootPath = Environment.getExternalStorageDirectory().path + "/"
+                Text(
+                    if (folders.isEmpty())
+                        "No call recording folder found. Turn on auto call recording in your dialer and make a test call."
+                    else
+                        "Recording folder: " + folders.joinToString { it.path.removePrefix(rootPath) },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+
+            var syncMsg by remember { mutableStateOf<String?>(null) }
+            var isSyncing by remember { mutableStateOf(false) }
+            val scope = rememberCoroutineScope()
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { manualRefresh++ }) { Text("Refresh") }
+
+                // Needs call-log permission, and only one sync at a time.
+                Button(enabled = hasCallLog && !isSyncing, onClick = {
+                    syncMsg = "Syncing…"
+                    isSyncing = true
+                    // Runs on the main thread; slow local work (call log, folder scan)
+                    // is pushed to IO below, network calls already switch to IO.
+                    scope.launch {
+                        try {
+                            val userId = ApiClient.getUserId(context)
+                            if (userId == null) { syncMsg = "Not logged in"; return@launch }
+
+                            // make sure the device is registered
+                            var deviceId = ApiClient.getDeviceId(context)
+                            if (deviceId == null) {
+                                val reg = ApiClient.registerDevice(
+                                    context,
+                                    brand = android.os.Build.MANUFACTURER,
+                                    model = android.os.Build.MODEL,
+                                    androidVersion = android.os.Build.VERSION.RELEASE,
+                                )
+                                reg.fold(
+                                    onSuccess = { deviceId = it },
+                                    onFailure = { syncMsg = "Register failed: ${it.message}"; return@launch },
+                                )
+                            }
+
+                            val lastId = ApiClient.getLastSyncedId(context)
+                            val callsToSend = try {
+                                withContext(Dispatchers.IO) {
+                                    CallLogReader.read(
+                                        context,
+                                        limit = CallLogReader.DEFAULT_LIMIT,
+                                        afterId = lastId,
+                                    )
+                                }
+                            } catch (e: SecurityException) {
+                                // Permission revoked since the button was enabled.
+                                hasCallLog = false
+                                syncMsg = "Call log permission needed"
+                                return@launch
+                            }
+                            if (callsToSend.isEmpty()) {
+                                syncMsg = "Up to date — no new calls ✓"
+                                return@launch
+                            }
+                            val result = ApiClient.syncCalls(context, deviceId!!, userId, callsToSend)
+                            result.fold(
+                                onSuccess = { needIds ->
+                                    syncMsg = "Synced ${callsToSend.size} calls, uploading ${needIds.size} recordings…"
+                                    val files = withContext(Dispatchers.IO) { RecordingFinder.listRecordings() }
+                                    var uploaded = 0
+                                    for (call in callsToSend) {
+                                        if (call.id.toString() !in needIds) continue
+                                        val recFile = withContext(Dispatchers.IO) { RecordingFinder.match(call, files) } ?: continue
+                                        val up = ApiClient.uploadRecording(context, deviceId!!, call.id.toString(), recFile)
+                                        if (up.isSuccess) uploaded++
+                                    }
+                                    // Save the highest call ID so next sync only reads newer ones.
+                                    val maxId = callsToSend.maxOf { it.id }
+                                    ApiClient.saveLastSyncedId(context, maxId)
+                                    syncMsg = "Synced ${callsToSend.size} calls, uploaded $uploaded recordings ✓"
+                                },
+                                onFailure = { syncMsg = "Sync failed: ${it.message}" },
+                            )
+                        } finally {
+                            isSyncing = false
+                        }
+                    }
+                }) { Text(if (isSyncing) "Syncing…" else "Sync") }
+            }
+
+            if (syncMsg != null) {
+                Text(syncMsg!!, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
+            }
+
+            Spacer(Modifier.height(4.dp))
+
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(rows, key = { it.call.id }) { row -> CallCard(row) }
+            }
+        }
+    }
+}
+
+@Composable
+fun CallCard(row: CallRow) {
+    val c = row.call
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp)) {
+            Text(c.name ?: c.number, fontWeight = FontWeight.SemiBold)
+            if (c.name != null) {
+                Text(c.number, style = MaterialTheme.typography.bodySmall)
+            }
+            Text(
+                "${c.type} · ${formatTime(c.startedAt)} · ${formatDuration(c.durationSec)}",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            val recordingText = when {
+                c.durationSec == 0L -> "Recording: not needed (not answered)"
+                row.recording != null -> "Recording: ${row.recording.name}"
+                else -> "Recording: not found"
+            }
+            Text(
+                recordingText,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (row.recording != null) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                "SIM id: ${c.simId ?: "unknown"}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+// ---------- helpers ----------
+
+fun hasCallLogPermission(context: Context): Boolean =
+    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG) ==
+            PackageManager.PERMISSION_GRANTED
+
+fun hasAllFilesAccess(context: Context): Boolean =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        Environment.isExternalStorageManager()
+    } else {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+    }
+
+/** Android 11+ needs "All files access" from Settings; older versions use a normal permission popup. */
+fun requestFilesAccess(context: Context, requestLegacy: () -> Unit) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        try {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:${context.packageName}"),
+                )
+            )
+        } catch (e: Exception) {
+            context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+        }
+    } else {
+        requestLegacy()
+    }
+}
+
+fun formatTime(millis: Long): String =
+    SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(millis))
+
+fun formatDuration(sec: Long): String = "%d:%02d".format(sec / 60, sec % 60)

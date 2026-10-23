@@ -1,0 +1,283 @@
+package com.example.calltrackerpoc
+
+import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.FormBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
+import okhttp3.MultipartBody
+import java.io.File
+import okhttp3.RequestBody.Companion.asRequestBody
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+
+object ApiClient {
+
+
+
+    // Your computer's IP on the Wi-Fi. Change this if your IP changes.
+    private const val BASE_URL = "https://call-tracker-backend-cioe.onrender.com"
+
+    private val client = OkHttpClient()
+
+    // --- simple token storage on the phone ---
+    private fun prefs(context: Context) =
+        context.getSharedPreferences("call_tracker", Context.MODE_PRIVATE)
+
+    fun saveToken(context: Context, token: String) {
+        prefs(context).edit().putString("token", token).apply()
+    }
+
+    fun getToken(context: Context): String? =
+        prefs(context).getString("token", null)
+
+    fun saveUserId(context: Context, userId: String) {
+        prefs(context).edit().putString("user_id", userId).apply()
+    }
+
+    fun getUserId(context: Context): String? =
+        prefs(context).getString("user_id", null)
+
+    fun clear(context: Context) {
+        prefs(context).edit().clear().apply()
+    }
+
+    // --- session expiry (server answered 401 on an authenticated request) ---
+    class UnauthorizedException : Exception("Session expired")
+
+    // Bumped whenever the session is invalidated, so the UI can switch to login.
+    private val _sessionExpired = MutableStateFlow(0)
+    val sessionExpired: StateFlow<Int> = _sessionExpired
+
+    // Drops only the login (token/user/role). Keeps device_id and the
+    // last_synced_id watermark so the same agent resumes where they left off.
+    private fun onUnauthorized(context: Context) {
+        prefs(context).edit()
+            .remove("token")
+            .remove("user_id")
+            .remove("role")
+            .putBoolean("session_expired", true)
+            .apply()
+        _sessionExpired.value++
+    }
+
+    fun isSessionExpired(context: Context): Boolean =
+        prefs(context).getBoolean("session_expired", false)
+
+    // --- login: sends email + password, gets back a token ---
+    suspend fun login(context: Context, email: String, password: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            try {
+                val body = FormBody.Builder()
+                    .add("username", email)
+                    .add("password", password)
+                    .build()
+
+                val request = Request.Builder()
+                    .url("$BASE_URL/auth/login")
+                    .post(body)
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    val text = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        return@withContext Result.failure(
+                            Exception("Login failed (${response.code})")
+                        )
+                    }
+                    val json = JSONObject(text)
+                    val token = json.getString("access_token")
+                    val user = json.getJSONObject("user")
+                    val role = user.getString("role")
+
+                    // Only agents may use the app — don't save anything for admins.
+                    if (role != "agent") {
+                        return@withContext Result.success(role)  // return role, save nothing
+                    }
+
+                    saveToken(context, token)
+                    saveUserId(context, user.getString("id"))
+                    prefs(context).edit().putString("role", role).remove("session_expired").apply()
+                    Result.success(role)
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    private val JSON = "application/json; charset=utf-8".toMediaType()
+
+    // Registers this phone, returns its device_id from the backend.
+    suspend fun registerDevice(
+        context: Context,
+        brand: String,
+        model: String,
+        androidVersion: String,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val token = getToken(context) ?: return@withContext Result.failure(Exception("Not logged in"))
+            val payload = JSONObject().apply {
+                put("brand", brand)
+                put("model", model)
+                put("android_version", androidVersion)
+            }
+            val request = Request.Builder()
+                .url("$BASE_URL/devices/register")
+                .addHeader("Authorization", "Bearer $token")
+                .post(payload.toString().toRequestBody(JSON))
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (response.code == 401) {
+                    onUnauthorized(context)
+                    return@withContext Result.failure(UnauthorizedException())
+                }
+                if (!response.isSuccessful)
+                    return@withContext Result.failure(Exception("Register failed (${response.code})"))
+                val deviceId = JSONObject(text).getString("device_id")
+                prefs(context).edit().putString("device_id", deviceId).apply()
+                Result.success(deviceId)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // Sends a list of calls to the backend. Returns how many were received.
+    // Sends calls, returns the list of client_call_ids that still need a recording.
+    suspend fun syncCalls(
+        context: Context,
+        deviceId: String,
+        userId: String,
+        calls: List<CallEntry>,
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
+        try {
+            val token = getToken(context) ?: return@withContext Result.failure(Exception("Not logged in"))
+
+            val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+            iso.timeZone = TimeZone.getTimeZone("UTC")
+
+            val callsArray = JSONArray()
+            for (c in calls) {
+                callsArray.put(JSONObject().apply {
+                    put("client_call_id", c.id.toString())
+                    put("phone_number", c.number)
+                    put("contact_name", c.name)
+                    put("direction", c.type.lowercase())
+                    put("started_at", iso.format(java.util.Date(c.startedAt)))
+                    put("duration_sec", c.durationSec)
+                })
+            }
+
+            val payload = JSONObject().apply {
+                put("device_id", deviceId)
+                put("user_id", userId)
+                put("calls", callsArray)
+            }
+
+            val request = Request.Builder()
+                .url("$BASE_URL/calls/batch")
+                .addHeader("Authorization", "Bearer $token")
+                .post(payload.toString().toRequestBody(JSON))
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (response.code == 401) {
+                    onUnauthorized(context)
+                    return@withContext Result.failure(UnauthorizedException())
+                }
+                if (!response.isSuccessful)
+                    return@withContext Result.failure(Exception("Sync failed (${response.code})"))
+                val json = JSONObject(text)
+                val arr = json.getJSONArray("need_recording")
+                val ids = (0 until arr.length()).map { arr.getString(it) }
+                Result.success(ids)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // Tells the backend this phone is alive. No body; the server records the time.
+    // Never throws — callers just log a failure and carry on.
+    suspend fun heartbeat(context: Context): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val token = getToken(context) ?: return@withContext Result.failure(Exception("Not logged in"))
+            val request = Request.Builder()
+                .url("$BASE_URL/sync/heartbeat")
+                .addHeader("Authorization", "Bearer $token")
+                .post(ByteArray(0).toRequestBody())
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful)
+                    return@withContext Result.failure(Exception("Heartbeat failed (${response.code})"))
+                Result.success(Unit)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun getDeviceId(context: Context): String? =
+        prefs(context).getString("device_id", null)
+
+    // Uploads one recording file for a given call.
+    suspend fun uploadRecording(
+        context: Context,
+        deviceId: String,
+        clientCallId: String,
+        file: File,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val token = getToken(context) ?: return@withContext Result.failure(Exception("Not logged in"))
+
+            val mediaType = "audio/mp4".toMediaType()
+            val body = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("device_id", deviceId)
+                .addFormDataPart("client_call_id", clientCallId)
+                .addFormDataPart(
+                    "file",
+                    file.name,
+                    file.asRequestBody(mediaType)
+                )
+                .build()
+
+            val request = Request.Builder()
+                .url("$BASE_URL/recordings/upload")
+                .addHeader("Authorization", "Bearer $token")
+                .post(body)
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (response.code == 401) {
+                    onUnauthorized(context)
+                    return@withContext Result.failure(UnauthorizedException())
+                }
+                if (!response.isSuccessful)
+                    return@withContext Result.failure(Exception("Upload failed (${response.code})"))
+                Result.success(Unit)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun getLastSyncedId(context: Context): Long =
+        prefs(context).getLong("last_synced_id", 0L)
+
+    fun saveLastSyncedId(context: Context, id: Long) {
+        prefs(context).edit().putLong("last_synced_id", id).apply()
+    }
+}
