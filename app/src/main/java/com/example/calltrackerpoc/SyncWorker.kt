@@ -25,7 +25,13 @@ class SyncWorker(
 
         return try {
             // First run ever: start from now, don't upload the existing call history.
-            CallSync.ensureBaseline(ctx)
+            // Until the call log is readable there's no baseline, so don't sync;
+            // the next periodic run tries again.
+            when (CallSync.ensureBaseline(ctx)) {
+                CallSync.Baseline.NotReadable -> return Result.success()
+                is CallSync.Baseline.JustSet -> return Result.success()  // first run: sync nothing
+                CallSync.Baseline.Exists -> Unit
+            }
 
             // Ensure device is registered.
             var deviceId = ApiClient.getDeviceId(ctx)

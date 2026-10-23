@@ -207,16 +207,18 @@ fun PocScreen(resumeTick: Int) {
                             }
 
                             // First run ever: start from now, don't upload the existing call history.
-                            val baselined = try {
-                                CallSync.ensureBaseline(context)
-                            } catch (e: SecurityException) {
-                                hasCallLog = false
-                                syncMsg = "Call log permission needed"
-                                return@launch
-                            }
-                            if (baselined) {
-                                syncMsg = "Sync started — only calls from now on will be sent ✓"
-                                return@launch
+                            // Must finish before any sync; nothing syncs until it succeeds.
+                            when (CallSync.ensureBaseline(context)) {
+                                CallSync.Baseline.NotReadable -> {
+                                    hasCallLog = hasCallLogPermission(context)
+                                    syncMsg = "Can't read the call log yet — nothing synced. Check call log permission."
+                                    return@launch
+                                }
+                                is CallSync.Baseline.JustSet -> {
+                                    syncMsg = "Sync started — only calls from now on will be sent ✓"
+                                    return@launch
+                                }
+                                CallSync.Baseline.Exists -> Unit
                             }
 
                             // Syncs every new call page by page (oldest _ID first); the

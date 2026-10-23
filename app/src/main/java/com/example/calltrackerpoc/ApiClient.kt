@@ -50,11 +50,10 @@ object ApiClient {
     // resumes where sync left off instead of re-baselining and skipping calls.
     fun clear(context: Context) {
         val p = prefs(context)
-        val hasMarker = p.contains("last_synced_id")
         val marker = p.getLong("last_synced_id", 0L)
         p.edit().apply {
             clear()
-            if (hasMarker) putLong("last_synced_id", marker)
+            if (marker > 0L) putLong("last_synced_id", marker)
         }.apply()
     }
 
@@ -282,10 +281,17 @@ object ApiClient {
         }
     }
 
-    // True once the watermark has ever been written (first-run baseline or a sync).
-    // Lets us tell "never initialised" apart from a stored value.
+    // True once a real watermark exists (first-run baseline or a sync). A stored
+    // 0 counts as "never initialised": it can only come from a baseline taken
+    // while the call log was unreadable, and syncing from 0 would upload the
+    // whole history.
     fun hasLastSyncedId(context: Context): Boolean =
-        prefs(context).contains("last_synced_id")
+        prefs(context).getLong("last_synced_id", 0L) > 0L
+
+    // Synchronous write, used for the first-run baseline so it is on disk
+    // before anything syncs (a process kill can't lose it and re-baseline later).
+    fun commitLastSyncedId(context: Context, id: Long): Boolean =
+        prefs(context).edit().putLong("last_synced_id", id).commit()
 
     fun getLastSyncedId(context: Context): Long =
         prefs(context).getLong("last_synced_id", 0L)

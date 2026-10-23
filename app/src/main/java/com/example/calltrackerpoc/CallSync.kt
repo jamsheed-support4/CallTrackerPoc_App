@@ -1,6 +1,7 @@
 package com.example.calltrackerpoc
 
 import android.content.Context
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -11,16 +12,46 @@ import kotlinx.coroutines.withContext
  */
 object CallSync {
 
+    private const val TAG = "CallSync"
+
+    sealed interface Baseline {
+        /** A real watermark already exists — safe to sync. */
+        data object Exists : Baseline
+        /** Baseline was set just now. Sync nothing this run (first run). */
+        data class JustSet(val id: Long) : Baseline
+        /** Call log can't be read yet. No baseline saved; don't sync. */
+        data object NotReadable : Baseline
+    }
+
     /**
-     * First run only ("start from now"): if the watermark has never been set,
-     * set it to the current highest call-log _ID so existing calls are skipped.
+     * First run only ("start from now"): if no real watermark exists, set it to
+     * the current highest call-log _ID so existing calls are never synced.
+     * Only does so when the call log is actually readable (permission granted
+     * AND maxId > 0); otherwise saves nothing, so a 0 baseline can't happen.
      * Never runs again once a watermark exists (it survives logout/re-login).
-     * Returns true if the baseline was set by this call.
      */
-    suspend fun ensureBaseline(context: Context): Boolean = withContext(Dispatchers.IO) {
-        if (ApiClient.hasLastSyncedId(context)) return@withContext false
-        ApiClient.saveLastSyncedId(context, CallLogReader.maxId(context))
-        true
+    suspend fun ensureBaseline(context: Context): Baseline = withContext(Dispatchers.IO) {
+        if (ApiClient.hasLastSyncedId(context)) return@withContext Baseline.Exists
+
+        val permission = hasCallLogPermission(context)
+        val maxId = if (!permission) 0L else try {
+            CallLogReader.maxId(context)
+        } catch (e: SecurityException) {
+            0L
+        }
+        val readable = permission && maxId > 0L
+
+        if (!readable) {
+            Log.i(TAG, "First-run baseline NOT set: call log not readable " +
+                "(permission=$permission, maxId=$maxId). Waiting; nothing synced.")
+            return@withContext Baseline.NotReadable
+        }
+
+        val saved = ApiClient.commitLastSyncedId(context, maxId)
+        Log.i(TAG, "First-run baseline set: last_synced_id=$maxId " +
+            "(callLogReadable=true, permission=$permission, savedToDisk=$saved). " +
+            "Calls with _ID <= $maxId will not be synced.")
+        Baseline.JustSet(maxId)
     }
 
     /**
@@ -39,6 +70,13 @@ object CallSync {
         userId: String,
         onPageSynced: suspend (page: List<CallEntry>, needIds: List<String>) -> Unit,
     ): Result<Int> {
+        // Safety net: never sync without a real watermark, or we'd read from
+        // _ID 0 and upload the entire history. Callers run ensureBaseline first.
+        if (!ApiClient.hasLastSyncedId(context)) {
+            Log.w(TAG, "syncPending skipped: no baseline yet")
+            return Result.success(0)
+        }
+
         var total = 0
         try {
             var lastId = ApiClient.getLastSyncedId(context)

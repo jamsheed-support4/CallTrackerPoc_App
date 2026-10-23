@@ -47,7 +47,12 @@ object CallLogReader {
         return result
     }
 
-    /** Highest _ID currently in the call log, or 0 if the log is empty. */
+    /**
+     * Highest _ID currently in the call log, or 0 if no row could be read.
+     * Throws SecurityException without permission on stock Android; some OEM
+     * builds instead return an empty/null cursor, which also yields 0 — so
+     * callers must treat 0 as "not readable", never as a real ID.
+     */
     fun maxId(context: Context): Long {
         context.contentResolver.query(
             CallLog.Calls.CONTENT_URI,
