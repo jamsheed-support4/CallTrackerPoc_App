@@ -31,8 +31,10 @@ import androidx.compose.ui.unit.dp
 
 /**
  * "Background setup" prompts so OEM battery savers don't kill background sync:
- * a battery-optimization exemption (shown only until granted) and an autostart
- * deep-link for the phone's brand, with manual steps as a fallback.
+ * a battery-optimization exemption (shown only until granted) and, on brands that
+ * have a separate autostart permission (Xiaomi, Oppo family, Vivo), an autostart
+ * deep-link with manual steps as a fallback. Other brands only need the battery
+ * exemption, so the autostart button is hidden there.
  */
 @Composable
 fun BackgroundSetupSection(resumeTick: Int) {
@@ -66,21 +68,23 @@ fun BackgroundSetupSection(resumeTick: Int) {
                 Text("✓ Battery optimization: off for this app", style = MaterialTheme.typography.bodySmall)
             }
 
-            OutlinedButton(onClick = {
-                autostartNote = if (openAutostartSettings(context, brand)) null
-                else "Couldn't open the autostart screen directly — follow the steps below."
-            }) {
-                Text("Enable autostart")
-            }
+            if (brand.hasAutostart) {
+                OutlinedButton(onClick = {
+                    autostartNote = if (openAutostartSettings(context, brand)) null
+                    else "Couldn't open the autostart screen directly — follow the steps below."
+                }) {
+                    Text("Enable autostart")
+                }
 
-            if (autostartNote != null) {
-                Text(
-                    autostartNote!!,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
+                if (autostartNote != null) {
+                    Text(
+                        autostartNote!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
-            Text(brand.manualSteps, style = MaterialTheme.typography.bodySmall)
+            brand.note?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         }
     }
 }
@@ -105,7 +109,11 @@ fun requestIgnoreBatteryOptimizations(context: Context) {
 
 // ---------- OEM autostart ----------
 
-enum class PhoneBrand(val manualSteps: String, val autostartScreens: List<ComponentName>) {
+/**
+ * [note] is the manual steps for autostart brands, or an optional one-line tip for
+ * the rest. Only brands with [autostartScreens] get the "Enable autostart" button.
+ */
+enum class PhoneBrand(val note: String?, val autostartScreens: List<ComponentName>) {
     XIAOMI(
         "Xiaomi / Redmi / Poco: Security app → Manage apps → Permissions → Autostart → turn on Call Tracker. " +
             "Also: Settings → Apps → Call Tracker → Battery saver → No restrictions.",
@@ -133,19 +141,14 @@ enum class PhoneBrand(val manualSteps: String, val autostartScreens: List<Compon
             ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"),
         ),
     ),
+    // No autostart toggle on these; the battery exemption above covers them.
     SAMSUNG(
-        "Samsung: Settings → Apps → Call Tracker → Battery → Unrestricted. " +
-            "Also make sure it's not in Battery → Background usage limits → Sleeping / Deep sleeping apps.",
-        listOf(
-            ComponentName("com.samsung.android.lool", "com.samsung.android.sm.battery.ui.BatteryActivity"),
-            ComponentName("com.samsung.android.sm", "com.samsung.android.sm.ui.battery.BatteryActivity"),
-        ),
-    ),
-    OTHER(
-        "Open Settings → Apps → Call Tracker. Turn on Autostart / Auto launch if your phone has it, " +
-            "and set Battery to Unrestricted / No restrictions.",
+        "Samsung: also make sure Call Tracker isn't in Battery → Background usage limits → Sleeping / Deep sleeping apps.",
         emptyList(),
-    );
+    ),
+    OTHER(null, emptyList());
+
+    val hasAutostart: Boolean get() = autostartScreens.isNotEmpty()
 
     companion object {
         fun detect(): PhoneBrand {
