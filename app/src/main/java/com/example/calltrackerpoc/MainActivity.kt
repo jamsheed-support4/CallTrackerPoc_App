@@ -173,6 +173,8 @@ fun PocScreen(resumeTick: Int) {
                 )
             }
 
+            BackgroundSetupSection(resumeTick)
+
             var syncMsg by remember { mutableStateOf<String?>(null) }
             var isSyncing by remember { mutableStateOf(false) }
             val scope = rememberCoroutineScope()
