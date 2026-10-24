@@ -34,6 +34,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".SetupActivity"
+            android:exported="false"
+            android:label="Setup"
+            android:theme="@style/Theme.CallTrackerPoc" />
     </application>
 
 </manifest>

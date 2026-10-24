@@ -12,14 +12,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,17 +35,13 @@ import androidx.compose.ui.unit.dp
  * exemption, so the autostart button is hidden there.
  */
 @Composable
-fun BackgroundSetupSection(resumeTick: Int) {
+fun BackgroundSetupSection() {
     val context = LocalContext.current
-    var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     var autostartNote by remember { mutableStateOf<String?>(null) }
 
-    // Re-check when returning from the system dialog / settings.
-    LaunchedEffect(resumeTick) {
-        batteryExempt = isIgnoringBatteryOptimizations(context)
-    }
-
     val brand = PhoneBrand.detect()
+    // Battery exemption moved to the Setup screen; nothing left to show on plain brands.
+    if (!brand.hasAutostart && brand.note == null) return
 
     Card(
         Modifier.fillMaxWidth(),
@@ -59,14 +53,6 @@ fun BackgroundSetupSection(resumeTick: Int) {
                 "So calls keep syncing when the app is closed:",
                 style = MaterialTheme.typography.bodySmall,
             )
-
-            if (!batteryExempt) {
-                Button(onClick = { requestIgnoreBatteryOptimizations(context) }) {
-                    Text("Allow running in background")
-                }
-            } else {
-                Text("✓ Battery optimization: off for this app", style = MaterialTheme.typography.bodySmall)
-            }
 
             if (brand.hasAutostart) {
                 OutlinedButton(onClick = {

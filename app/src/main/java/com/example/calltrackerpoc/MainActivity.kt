@@ -10,9 +10,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -23,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -98,21 +97,15 @@ fun PocScreen(resumeTick: Int) {
     var hasCallLog by remember { mutableStateOf(hasCallLogPermission(context)) }
     var hasFiles by remember { mutableStateOf(hasAllFilesAccess(context)) }
     var rows by remember { mutableStateOf(emptyList<CallRow>()) }
-    var folders by remember { mutableStateOf(emptyList<File>()) }
     var manualRefresh by remember { mutableIntStateOf(0) }
+    var setupStatus by remember { mutableStateOf<SetupStatus?>(null) }
 
-    val callLogLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted -> hasCallLog = granted }
-
-    val legacyStorageLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted -> hasFiles = granted }
-
-    // Re-check permissions whenever the app comes back to the foreground.
+    // Re-check permissions + setup checklist whenever the app comes back to the
+    // foreground (including returning from the Setup screen).
     LaunchedEffect(resumeTick) {
         hasCallLog = hasCallLogPermission(context)
         hasFiles = hasAllFilesAccess(context)
+        setupStatus = checkSetupStatus(context)
     }
 
     // Load calls + match recordings (off the main thread).
@@ -121,12 +114,11 @@ fun PocScreen(resumeTick: Int) {
             rows = emptyList()   // don't keep showing calls once permission is gone
             return@LaunchedEffect
         }
-        val (loadedRows, foundFolders) = try {
+        val loadedRows = try {
             withContext(Dispatchers.IO) {
                 val calls = CallLogReader.read(context)
                 val files = if (hasFiles) RecordingFinder.listRecordings() else emptyList()
-                val found = if (hasFiles) RecordingFinder.foldersFound() else emptyList()
-                calls.map { CallRow(it, RecordingFinder.match(it, files)) } to found
+                calls.map { CallRow(it, RecordingFinder.match(it, files)) }
             }
         } catch (e: SecurityException) {
             // Permission revoked after the check: fall back to the "Allow call log access" state.
@@ -135,7 +127,6 @@ fun PocScreen(resumeTick: Int) {
             return@LaunchedEffect
         }
         rows = loadedRows
-        folders = foundFolders
     }
 
     Scaffold { padding ->
@@ -152,32 +143,35 @@ fun PocScreen(resumeTick: Int) {
                 fontWeight = FontWeight.Bold,
             )
 
-            if (!hasCallLog) {
-                Button(onClick = { callLogLauncher.launch(Manifest.permission.READ_CALL_LOG) }) {
-                    Text("Allow call log access")
-                }
-            }
-
-            if (!hasFiles) {
-                Button(onClick = {
-                    requestFilesAccess(context) {
-                        legacyStorageLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
-                    }
-                }) {
-                    Text("Allow file access (for recordings)")
+            // Permissions + battery + folder checks live on the Setup screen; this button
+            // is the way in, and shouts while anything is missing.
+            val setup = setupStatus
+            val openSetup = { context.startActivity(Intent(context, SetupActivity::class.java)) }
+            if (setup != null && setup.allGood) {
+                OutlinedButton(onClick = openSetup, modifier = Modifier.fillMaxWidth()) {
+                    Text("✓ Setup complete")
                 }
             } else {
-                val rootPath = Environment.getExternalStorageDirectory().path + "/"
-                Text(
-                    if (folders.isEmpty())
-                        "No call recording folder found. Turn on auto call recording in your dialer and make a test call."
-                    else
-                        "Recording folder: " + folders.joinToString { it.path.removePrefix(rootPath) },
-                    style = MaterialTheme.typography.bodySmall,
-                )
+                Button(
+                    onClick = openSetup,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text("⚠️ Setup incomplete — tap to finish", fontWeight = FontWeight.SemiBold)
+                }
+                if (!hasCallLog) {
+                    Text(
+                        "This phone isn't ready yet. Open Setup and get every item green to start tracking calls.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
 
-            BackgroundSetupSection(resumeTick)
+            BackgroundSetupSection()
 
             var syncMsg by remember { mutableStateOf<String?>(null) }
             var isSyncing by remember { mutableStateOf(false) }
