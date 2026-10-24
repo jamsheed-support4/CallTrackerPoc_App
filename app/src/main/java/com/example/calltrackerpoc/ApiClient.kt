@@ -1,6 +1,10 @@
 package com.example.calltrackerpoc
 
 import android.content.Context
+import android.content.SharedPreferences
+import android.util.Log
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
@@ -35,34 +39,105 @@ object ApiClient {
         .writeTimeout(60, TimeUnit.SECONDS)
         .build()
 
-    // --- simple token storage on the phone ---
-    private fun prefs(context: Context) =
-        context.getSharedPreferences("call_tracker", Context.MODE_PRIVATE)
+    // --- token / session storage on the phone ---
+    // Everything lives in an encrypted prefs file (key held in the Android Keystore).
+    // The old plain file is only read once, to migrate existing installs.
+    private const val PLAIN_PREFS = "call_tracker"
+    private const val SECURE_PREFS = "call_tracker_secure"
+    private const val TAG = "ApiClient"
 
-    fun saveToken(context: Context, token: String) {
-        prefs(context).edit().putString("token", token).apply()
+    @Volatile private var cachedPrefs: SharedPreferences? = null
+
+    private fun prefs(context: Context): SharedPreferences =
+        cachedPrefs ?: synchronized(this) {
+            cachedPrefs ?: openPrefs(context.applicationContext).also { cachedPrefs = it }
+        }
+
+    // Never throws. If the keystore misbehaves (some OEM devices), falls back to the
+    // plain file so the app still starts; the next launch retries encryption and
+    // migrates whatever was written in the meantime.
+    private fun openPrefs(app: Context): SharedPreferences {
+        val plain = app.getSharedPreferences(PLAIN_PREFS, Context.MODE_PRIVATE)
+        val secure = try {
+            createEncryptedPrefs(app).also { it.all }  // read once so a bad key fails here
+        } catch (e: Exception) {
+            Log.e(TAG, "Encrypted prefs unavailable, using plain storage this run", e)
+            return plain
+        }
+        return try {
+            if (migrate(plain, secure)) secure else plain
+        } catch (e: Exception) {
+            // Old values are still in the plain file: use it this run, retry next launch.
+            Log.e(TAG, "Prefs migration failed, using plain storage this run", e)
+            plain
+        }
+    }
+
+    @Suppress("DEPRECATION")  // still the standard drop-in encrypted SharedPreferences
+    private fun createEncryptedPrefs(app: Context): SharedPreferences {
+        val masterKey = MasterKey.Builder(app)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        return EncryptedSharedPreferences.create(
+            app,
+            SECURE_PREFS,
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+        )
+    }
+
+    // Read old -> write encrypted (committed) -> remove old, so agents already
+    // logged in stay logged in and keep their watermark. Plain values win: they
+    // only exist before migration or from a fallback run, so they are the newest.
+    // Returns false if the encrypted write failed (old values left untouched).
+    private fun migrate(plain: SharedPreferences, secure: SharedPreferences): Boolean {
+        val old = plain.all
+        if (old.isNotEmpty()) {
+            val e = secure.edit()
+            for ((key, value) in old) {
+                when (value) {
+                    is String -> e.putString(key, value)
+                    is Long -> e.putLong(key, value)
+                    is Int -> e.putInt(key, value)
+                    is Boolean -> e.putBoolean(key, value)
+                    is Float -> e.putFloat(key, value)
+                }
+            }
+            if (!e.commit()) return false  // keep the plain copy; retry next launch
+            plain.edit().clear().commit()
+            Log.i(TAG, "Migrated ${old.size} values to encrypted prefs")
+        }
+        // Installs from before the last-agent rule: the logged-in agent counts as the
+        // last agent, so their next login (e.g. after a 401) keeps the watermark.
+        if (secure.getString("last_agent_id", null) == null) {
+            secure.getString("user_id", null)?.let {
+                secure.edit().putString("last_agent_id", it).commit()
+            }
+        }
+        return true
     }
 
     fun getToken(context: Context): String? =
         prefs(context).getString("token", null)
 
-    fun saveUserId(context: Context, userId: String) {
-        prefs(context).edit().putString("user_id", userId).apply()
-    }
-
     fun getUserId(context: Context): String? =
         prefs(context).getString("user_id", null)
 
-    // Wipes everything except the last_synced_id watermark, so a later login
-    // resumes where sync left off instead of re-baselining and skipping calls.
-    fun clear(context: Context) {
-        val p = prefs(context)
-        val marker = p.getLong("last_synced_id", 0L)
-        p.edit().apply {
-            clear()
-            if (marker > 0L) putLong("last_synced_id", marker)
-        }.apply()
+    // Logout: drops the login only. Keeps last_synced_id and last_agent_id so the
+    // same agent logging back in resumes without losing calls made while logged
+    // out. Keeps device_id too. The next login clears both if the agent changed.
+    fun logout(context: Context) {
+        prefs(context).edit()
+            .remove("token")
+            .remove("user_id")
+            .remove("role")
+            .remove("session_expired")
+            .commit()
     }
+
+    /** Login succeeded but the account isn't an agent. Nothing was saved. */
+    class NotAgentException(val role: String) : Exception("This app is for agents. Admins use the dashboard.")
 
     // --- session expiry (server answered 401 on an authenticated request) ---
     class UnauthorizedException : Exception("Session expired")
@@ -110,16 +185,34 @@ object ApiClient {
                     val json = JSONObject(text)
                     val token = json.getString("access_token")
                     val user = json.getJSONObject("user")
-                    val role = user.getString("role")
+                    val role = user.optString("role", "")
 
-                    // Only agents may use the app — don't save anything for admins.
+                    // Only agents may use the app. Admins and any other/missing role are
+                    // rejected and nothing is saved.
                     if (role != "agent") {
-                        return@withContext Result.success(role)  // return role, save nothing
+                        return@withContext Result.failure(NotAgentException(role))
                     }
 
-                    saveToken(context, token)
-                    saveUserId(context, user.getString("id"))
-                    prefs(context).edit().putString("role", role).remove("session_expired").apply()
+                    val userId = user.getString("id")
+                    val p = prefs(context)
+                    val edit = p.edit()
+                        .putString("token", token)
+                        .putString("user_id", userId)
+                        .putString("role", role)
+                        .remove("session_expired")
+                    // Same agent as last time: keep the watermark, so calls made while
+                    // logged out still sync. A different agent (or none remembered):
+                    // drop it, so ensureBaseline() starts fresh from now and nobody
+                    // gets the previous agent's calls. Also drop device_id, so the phone
+                    // re-registers under the new agent (heartbeat/recordings route to them).
+                    if (p.getString("last_agent_id", null) != userId) {
+                        edit.remove("last_synced_id")
+                        edit.remove("device_id")
+                        Log.i(TAG, "Login: agent changed, watermark + device_id cleared for a fresh start")
+                    }
+                    edit.putString("last_agent_id", userId)
+                    // commit (not apply): must be on disk before the scheduler starts syncing.
+                    edit.commit()
                     Result.success(role)
                 }
             } catch (e: Exception) {

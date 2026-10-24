@@ -20,7 +20,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.Alignment
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
@@ -74,7 +77,16 @@ class MainActivity : ComponentActivity() {
                     if (loggedIn) SyncScheduler.start(applicationContext)
                 }
                 if (loggedIn) {
-                    PocScreen(resumeTick.intValue)
+                    PocScreen(
+                        resumeTick.intValue,
+                        onLogout = {
+                            // Stop background sync, drop the login (watermark and last
+                            // agent are kept; the next login decides about re-baselining).
+                            SyncScheduler.stop(applicationContext)
+                            ApiClient.logout(applicationContext)
+                            loggedIn = false
+                        },
+                    )
                 } else {
                     LoginScreen(onLoggedIn = { loggedIn = true })
                 }
@@ -91,8 +103,23 @@ class MainActivity : ComponentActivity() {
 data class CallRow(val call: CallEntry, val recording: File?)
 
 @Composable
-fun PocScreen(resumeTick: Int) {
+fun PocScreen(resumeTick: Int, onLogout: () -> Unit) {
     val context = LocalContext.current
+    var confirmLogout by remember { mutableStateOf(false) }
+
+    if (confirmLogout) {
+        AlertDialog(
+            onDismissRequest = { confirmLogout = false },
+            title = { Text("Log out?") },
+            text = { Text("Calls won't sync until you log in again.") },
+            confirmButton = {
+                TextButton(onClick = { confirmLogout = false; onLogout() }) { Text("Log out") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmLogout = false }) { Text("Cancel") }
+            },
+        )
+    }
 
     var hasCallLog by remember { mutableStateOf(hasCallLogPermission(context)) }
     var hasFiles by remember { mutableStateOf(hasAllFilesAccess(context)) }
@@ -137,11 +164,18 @@ fun PocScreen(resumeTick: Int) {
                 .fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                "Call Tracker POC",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Call Tracker POC",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { confirmLogout = true }) { Text("Log out") }
+            }
 
             // Permissions + battery + folder checks live on the Setup screen; this button
             // is the way in, and shouts while anything is missing.

@@ -75,16 +75,16 @@ fun LoginScreen(onLoggedIn: () -> Unit) {
                 scope.launch {
                     val result = ApiClient.login(context, email.trim().lowercase(), password)
                     loading = false
+                    // login() only succeeds for role "agent"; anything else saved nothing.
                     result.fold(
-                        onSuccess = { role ->
-                            if (role == "admin") {
-                                error = "This app is for sales agents. Admins use the dashboard."
-                                ApiClient.clear(context)   // don't keep the admin logged in
+                        onSuccess = { onLoggedIn() },
+                        onFailure = {
+                            error = if (it is ApiClient.NotAgentException) {
+                                "This app is for agents. Admins use the dashboard."
                             } else {
-                                onLoggedIn()
+                                "Incorrect email or password, or server unreachable"
                             }
                         },
-                        onFailure = { error = "Incorrect email or password, or server unreachable" },
                     )
                 }
             },
