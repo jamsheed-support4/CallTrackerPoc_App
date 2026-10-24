@@ -69,8 +69,12 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(sessionExpired, resumeTick.intValue) {
                     if (ApiClient.getToken(this@MainActivity) == null) loggedIn = false
                 }
+                // Schedule background sync once per login, not on every recomposition.
+                // (WorkManager's KEEP policy leaves already-scheduled work untouched.)
+                LaunchedEffect(loggedIn) {
+                    if (loggedIn) SyncScheduler.start(applicationContext)
+                }
                 if (loggedIn) {
-                    SyncScheduler.start(this@MainActivity)
                     PocScreen(resumeTick.intValue)
                 } else {
                     LoginScreen(onLoggedIn = { loggedIn = true })

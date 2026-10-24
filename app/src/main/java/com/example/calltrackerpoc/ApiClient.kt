@@ -13,6 +13,7 @@ import org.json.JSONArray
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.TimeUnit
 import okhttp3.MultipartBody
 import java.io.File
 import okhttp3.RequestBody.Companion.asRequestBody
@@ -26,7 +27,13 @@ object ApiClient {
     // Your computer's IP on the Wi-Fi. Change this if your IP changes.
     private const val BASE_URL = "https://call-tracker-backend-cioe.onrender.com"
 
-    private val client = OkHttpClient()
+    // The Render free-tier backend sleeps when idle and takes ~30–60s to wake.
+    // OkHttp's 10s defaults would fail the first request after a cold start.
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
 
     // --- simple token storage on the phone ---
     private fun prefs(context: Context) =

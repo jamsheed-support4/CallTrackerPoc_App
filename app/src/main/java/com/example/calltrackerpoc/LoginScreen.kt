@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
@@ -91,6 +92,19 @@ fun LoginScreen(onLoggedIn: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(if (loading) "Signing in…" else "Sign in")
+        }
+
+        // The backend sleeps when idle and can take up to ~60s to wake.
+        if (loading) {
+            Spacer(Modifier.height(16.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    "Connecting… the server may take a moment to wake up.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
         }
     }
 }
