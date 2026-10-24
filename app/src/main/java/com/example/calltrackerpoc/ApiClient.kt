@@ -408,6 +408,17 @@ object ApiClient {
         }
     }
 
+    // Content type from the file extension; audio/mp4 when unknown.
+    private fun audioMimeType(file: File): String = when (file.extension.lowercase()) {
+        "m4a", "aac" -> "audio/mp4"
+        "mp3" -> "audio/mpeg"
+        "wav" -> "audio/wav"
+        "amr" -> "audio/amr"
+        "3gp" -> "audio/3gpp"
+        "ogg", "opus" -> "audio/ogg"
+        else -> "audio/mp4"
+    }
+
     // Uploads one recording file for a given call.
     suspend fun uploadRecording(
         context: Context,
@@ -418,7 +429,7 @@ object ApiClient {
         try {
             val token = getToken(context) ?: return@withContext Result.failure(Exception("Not logged in"))
 
-            val mediaType = "audio/mp4".toMediaType()
+            val mediaType = audioMimeType(file).toMediaType()
             val body = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
                 .addFormDataPart("device_id", deviceId)

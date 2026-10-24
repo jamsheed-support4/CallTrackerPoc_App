@@ -71,12 +71,22 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(sessionExpired, resumeTick.intValue) {
                     if (ApiClient.getToken(this@MainActivity) == null) loggedIn = false
                 }
-                // Schedule background sync once per login, not on every recomposition.
-                // (WorkManager's KEEP policy leaves already-scheduled work untouched.)
-                LaunchedEffect(loggedIn) {
-                    if (loggedIn) SyncScheduler.start(applicationContext)
+                // One-time consent notice, re-checked on each login (stored per user).
+                var consented by remember(loggedIn) {
+                    mutableStateOf(Consent.isAcknowledged(this@MainActivity))
                 }
-                if (loggedIn) {
+                // Schedule background sync once per login, not on every recomposition,
+                // and only after the agent has seen the consent notice.
+                // (WorkManager's KEEP policy leaves already-scheduled work untouched.)
+                LaunchedEffect(loggedIn, consented) {
+                    if (loggedIn && consented) SyncScheduler.start(applicationContext)
+                }
+                if (loggedIn && !consented) {
+                    ConsentScreen(onAcknowledged = {
+                        Consent.acknowledge(applicationContext)
+                        consented = true
+                    })
+                } else if (loggedIn) {
                     PocScreen(
                         resumeTick.intValue,
                         onLogout = {

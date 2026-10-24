@@ -14,15 +14,37 @@ object RecordingFinder {
     // These vary by brand and OS version — if your phone uses a different
     // folder, find it with a file manager and add it here.
     private val candidateFolders = listOf(
-        "Recordings/Call",                      // Samsung (One UI 4+)
+        // Samsung
+        "Recordings/Call",                      // Samsung (One UI 4+, incl. One UI 6)
         "Call",                                 // older Samsung
-        "MIUI/sound_recorder/call_rec",         // Xiaomi / Redmi / Poco
+        "Recordings/Voice Recorder/Call",       // Samsung (some One UI 5/6 builds)
+        // Xiaomi / Redmi / Poco
+        "MIUI/sound_recorder/call_rec",         // MIUI
+        "Recordings/call_rec",                  // HyperOS
+        "Recordings/Call Recorder",             // HyperOS (some builds)
+        "Music/Recordings/call_rec",            // HyperOS (some builds)
+        "Android/media/com.android.soundrecorder/MIUI/sound_recorder/call_rec",
+        "Android/media/com.miui.soundrecorder/MIUI/sound_recorder/call_rec",
+        // Realme / Oppo / OnePlus (ColorOS / OxygenOS)
         "Recordings/Call Recordings",           // Realme / Oppo / OnePlus (ColorOS)
         "Music/Recordings/Call Recordings",     // Realme / Oppo (older)
+        "Record/PhoneRecord",                   // OnePlus / Oppo (older)
+        "Recordings/PhoneRecord",
+        "Android/media/com.oneplus.dialer/Recordings",
+        // Vivo / iQOO
         "Record/Call",                          // Vivo
-        "Sounds/CallRecord",
+        "Recordings/Record/Call",               // Vivo (OriginOS / Funtouch 13+)
+        // Honor / Huawei
+        "Sounds/CallRecord",                    // Huawei / Honor (EMUI / MagicOS)
+        "Recordings/CallRecord",                // Honor (MagicOS 7+)
+        "Music/Recordings/CallRecord",
+        // Motorola / Nokia
+        "Music/Call Recordings",
+        // Generic
         "CallRecordings",
-    )
+        "Call Recordings",
+        "Recordings/Calls",
+    ).distinctBy { it.lowercase() }
 
     private val audioExtensions = setOf("m4a", "mp3", "amr", "aac", "wav", "3gp", "ogg", "opus")
 
