@@ -28,8 +28,8 @@ object ApiClient {
 
 
 
-    // Your computer's IP on the Wi-Fi. Change this if your IP changes.
-    private const val BASE_URL = "https://call-tracker-backend-cioe.onrender.com"
+    // Backend base URL, injected at build time (buildConfigField in app/build.gradle.kts).
+    private val BASE_URL = BuildConfig.BASE_URL
 
     // The Render free-tier backend sleeps when idle and takes ~30–60s to wake.
     // OkHttp's 10s defaults would fail the first request after a cold start.
