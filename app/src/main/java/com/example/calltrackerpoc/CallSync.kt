@@ -135,7 +135,7 @@ object CallSync {
 
             // One fresh folder scan per cycle, shared by all pending calls.
             val matches = withContext(Dispatchers.IO) {
-                val files = RecordingFinder.listRecordings()
+                val files = RecordingFinder.listRecordings(context)
                 pending.mapNotNull { p -> RecordingFinder.match(p.call, files)?.let { p to it } }
             }
 

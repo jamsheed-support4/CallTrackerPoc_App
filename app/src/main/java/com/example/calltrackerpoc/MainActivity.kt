@@ -156,7 +156,7 @@ fun PocScreen(resumeTick: Int, onLogout: () -> Unit) {
         val loadedRows = try {
             withContext(Dispatchers.IO) {
                 val calls = CallLogReader.read(context)
-                val files = if (hasFiles) RecordingFinder.listRecordings() else emptyList()
+                val files = if (hasFiles) RecordingFinder.listRecordings(context) else emptyList()
                 calls.map { CallRow(it, RecordingFinder.match(it, files)) }
             }
         } catch (e: SecurityException) {
@@ -273,7 +273,7 @@ fun PocScreen(resumeTick: Int, onLogout: () -> Unit) {
                             var uploaded = 0
                             val result = CallSync.syncPending(context, devId, userId) { callsToSend, needIds ->
                                 syncMsg = "Synced ${callsToSend.size} calls, uploading ${needIds.size} recordings…"
-                                val files = withContext(Dispatchers.IO) { RecordingFinder.listRecordings() }
+                                val files = withContext(Dispatchers.IO) { RecordingFinder.listRecordings(context) }
                                 for (call in callsToSend) {
                                     if (call.id.toString() !in needIds) continue
                                     val recFile = withContext(Dispatchers.IO) { RecordingFinder.match(call, files) } ?: continue

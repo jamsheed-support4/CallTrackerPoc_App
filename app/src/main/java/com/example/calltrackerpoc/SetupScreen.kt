@@ -30,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,6 +39,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -47,20 +49,28 @@ data class SetupStatus(
     val files: Boolean,
     val batteryExempt: Boolean,
     val folders: List<File>,
+    /** The hand-picked folder as stored - set even when it no longer exists. */
+    val customFolderPath: String? = null,
 ) {
     val folderFound: Boolean get() = folders.isNotEmpty()
+
+    /** A folder was picked by hand but isn't there any more (moved, renamed, deleted). */
+    val customFolderMissing: Boolean
+        get() = customFolderPath != null && folders.none { it.path == customFolderPath }
+
     val allGood: Boolean get() = callLog && files && batteryExempt && folderFound
 }
 
 /** Folder scan needs file access and touches the disk, so it runs on IO. */
 suspend fun checkSetupStatus(context: Context): SetupStatus {
     val files = hasAllFilesAccess(context)
-    val folders = if (files) withContext(Dispatchers.IO) { RecordingFinder.foldersFound() } else emptyList()
+    val folders = if (files) withContext(Dispatchers.IO) { RecordingFinder.foldersFound(context) } else emptyList()
     return SetupStatus(
         callLog = hasCallLogPermission(context),
         files = files,
         batteryExempt = isIgnoringBatteryOptimizations(context),
         folders = folders,
+        customFolderPath = ApiClient.getCustomRecordingFolder(context),
     )
 }
 
@@ -98,6 +108,33 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
     val legacyStorageLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { recheck++ }
+
+    // Result of the last manual folder pick: confirmation, warning, or why it was refused.
+    var folderMessage by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    // System folder picker. Only the path is kept: scanning stays File-based, so a
+    // folder that doesn't map onto primary storage is refused and nothing is saved.
+    val folderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) { RecordingFolderPicker.resolve(uri) }
+            folderMessage = when (outcome) {
+                is RecordingFolderPicker.Outcome.Ok -> {
+                    ApiClient.setCustomRecordingFolder(context, outcome.folder.path)
+                    if (outcome.recordingCount > 0)
+                        "Found ${outcome.recordingCount} recordings in this folder."
+                    else
+                        "\u26a0\ufe0f Saved, but no recordings found in this folder yet. " +
+                            "Check it is where your phone saves call recordings."
+                }
+                is RecordingFolderPicker.Outcome.Rejected -> "\u26a0\ufe0f ${outcome.message}"
+            }
+            recheck++
+        }
+    }
 
     LaunchedEffect(resumeTick, recheck) {
         status = checkSetupStatus(context)
@@ -145,6 +182,7 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
                     onAction = { requestIgnoreBatteryOptimizations(context) },
                 )
                 val rootPath = Environment.getExternalStorageDirectory().path + "/"
+                val customPath = s.customFolderPath
                 SetupRow(
                     ok = s.folderFound,
                     label = "Recording folder detected",
@@ -153,7 +191,41 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
                         !s.files -> "Needs file access first."
                         else -> "Turn on auto call recording in your dialer and make a test call."
                     },
-                )
+                ) {
+                    Text(
+                        "Pick the folder where your phone saves call recordings.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (s.customFolderMissing) {
+                        Text(
+                            "\u26a0\ufe0f The folder you chose isn't there any more: " +
+                                customPath.orEmpty().removePrefix(rootPath),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    folderMessage?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                folderMessage = null
+                                folderPicker.launch(null)
+                            },
+                            enabled = s.files,
+                        ) {
+                            Text(if (s.folderFound || customPath != null) "Change" else "Choose folder manually")
+                        }
+                        if (customPath != null) {
+                            OutlinedButton(onClick = {
+                                ApiClient.setCustomRecordingFolder(context, null)
+                                folderMessage = "Back to automatic detection."
+                                recheck++
+                            }) { Text("Reset to automatic") }
+                        }
+                    }
+                }
 
                 Text(
                     if (s.allGood) "✓ Setup complete" else "⚠️ Setup incomplete",
@@ -180,6 +252,7 @@ private fun SetupRow(
     note: String? = null,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
+    content: (@Composable () -> Unit)? = null,
 ) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -199,6 +272,7 @@ private fun SetupRow(
             if (!ok && actionLabel != null && onAction != null) {
                 Button(onClick = onAction) { Text(actionLabel) }
             }
+            content?.invoke()
         }
     }
 }

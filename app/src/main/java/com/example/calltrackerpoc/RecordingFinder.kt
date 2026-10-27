@@ -1,5 +1,6 @@
 package com.example.calltrackerpoc
 
+import android.content.Context
 import android.os.Environment
 import java.io.File
 import kotlin.math.abs
@@ -40,6 +41,8 @@ object RecordingFinder {
         "Music/Recordings/CallRecord",
         // Motorola / Nokia
         "Music/Call Recordings",
+        // Third-party recorders
+        "Documents/CubeCallRecorder",            // Cube ACR (saves into subfolders like All)
         // Generic
         "CallRecordings",
         "Call Recordings",
@@ -50,20 +53,32 @@ object RecordingFinder {
 
     private val root: File get() = Environment.getExternalStorageDirectory()
 
-    /** Recording folders that actually exist on this phone. */
-    fun foldersFound(): List<File> =
-        candidateFolders.map { File(root, it) }.filter { it.isDirectory }
+    /** Audio files in [dir] and one level below it — the depth every scan uses. */
+    private fun scan(dir: File): List<File> =
+        dir.walkTopDown()
+            .maxDepth(2)
+            .filter { it.isFile && it.extension.lowercase() in audioExtensions }
+            .toList()
+
+    /** How many recordings a folder holds, at the same depth the scan uses. */
+    fun countRecordingsIn(dir: File): Int = scan(dir).size
+
+    /** The folder the agent picked by hand on the Setup screen, if it still exists. */
+    fun customFolder(context: Context): File? =
+        ApiClient.getCustomRecordingFolder(context)?.let(::File)?.takeIf { it.isDirectory }
+
+    /**
+     * Recording folders that actually exist on this phone: the hand-picked one
+     * first (so it wins when both hold the same file), then the auto-detected
+     * candidates, with duplicate paths dropped.
+     */
+    fun foldersFound(context: Context): List<File> =
+        (listOfNotNull(customFolder(context)) + candidateFolders.map { File(root, it) }.filter { it.isDirectory })
+            .distinctBy { it.absolutePath }
 
     /** All audio files inside the recording folders. */
-    fun listRecordings(): List<File> =
-        foldersFound()
-            .flatMap { dir ->
-                dir.walkTopDown()
-                    .maxDepth(2)
-                    .filter { it.isFile && it.extension.lowercase() in audioExtensions }
-                    .toList()
-            }
-            .distinct()
+    fun listRecordings(context: Context): List<File> =
+        foldersFound(context).flatMap { scan(it) }.distinct()
 
     /**
      * Picks the recording for [call]:

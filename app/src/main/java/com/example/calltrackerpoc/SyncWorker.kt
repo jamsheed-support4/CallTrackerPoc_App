@@ -50,7 +50,7 @@ class SyncWorker(
             val devId: String = deviceId
             val syncResult = CallSync.syncPending(ctx, devId, userId) { calls, needIds ->
                 if (hasAllFilesAccess(ctx)) {
-                    val files = RecordingFinder.listRecordings()
+                    val files = RecordingFinder.listRecordings(ctx)
                     for (call in calls) {
                         if (call.id.toString() !in needIds) continue
                         val recFile = RecordingFinder.match(call, files) ?: continue

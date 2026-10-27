@@ -522,4 +522,20 @@ object ApiClient {
     fun saveLastSyncedId(context: Context, id: Long) {
         prefs(context).edit().putLong("last_synced_id", id).apply()
     }
+
+    // --- recording folder chosen by hand (device-level) ---
+    // Absolute path on primary storage, picked on the Setup screen when
+    // auto-detection misses this phone's folder. Describes the phone, not the
+    // login, so logout() leaves it alone and a different agent inherits it.
+    private const val CUSTOM_FOLDER = "custom_recording_folder"
+
+    fun getCustomRecordingFolder(context: Context): String? =
+        prefs(context).getString(CUSTOM_FOLDER, null)?.takeIf { it.isNotBlank() }
+
+    // commit, not apply: the background worker may scan before apply lands.
+    fun setCustomRecordingFolder(context: Context, path: String?) {
+        val edit = prefs(context).edit()
+        if (path.isNullOrBlank()) edit.remove(CUSTOM_FOLDER) else edit.putString(CUSTOM_FOLDER, path)
+        edit.commit()
+    }
 }
