@@ -63,19 +63,21 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
+                // An existing token (from a connect, or from an older email+password
+                // login) counts as connected: nobody is forced to re-pair.
                 var loggedIn by remember {
                     mutableStateOf(ApiClient.getToken(this@MainActivity) != null)
                 }
-                // A 401 anywhere (incl. background sync) clears the token; drop to login.
+                // A 401 anywhere (incl. background sync) clears the token; drop to Connect.
                 val sessionExpired by ApiClient.sessionExpired.collectAsState()
                 LaunchedEffect(sessionExpired, resumeTick.intValue) {
                     if (ApiClient.getToken(this@MainActivity) == null) loggedIn = false
                 }
-                // One-time consent notice, re-checked on each login (stored per user).
+                // One-time consent notice, re-checked on each connect (stored per user).
                 var consented by remember(loggedIn) {
                     mutableStateOf(Consent.isAcknowledged(this@MainActivity))
                 }
-                // Schedule background sync once per login, not on every recomposition,
+                // Schedule background sync once per connect, not on every recomposition,
                 // and only after the agent has seen the consent notice.
                 // (WorkManager's KEEP policy leaves already-scheduled work untouched.)
                 LaunchedEffect(loggedIn, consented) {
@@ -91,14 +93,14 @@ class MainActivity : ComponentActivity() {
                         resumeTick.intValue,
                         onLogout = {
                             // Stop background sync, drop the login (watermark and last
-                            // agent are kept; the next login decides about re-baselining).
+                            // agent are kept; the next connect decides about re-baselining).
                             SyncScheduler.stop(applicationContext)
                             ApiClient.logout(applicationContext)
                             loggedIn = false
                         },
                     )
                 } else {
-                    LoginScreen(onLoggedIn = { loggedIn = true })
+                    ConnectScreen(onConnected = { loggedIn = true })
                 }
             }
         }
@@ -121,7 +123,7 @@ fun PocScreen(resumeTick: Int, onLogout: () -> Unit) {
         AlertDialog(
             onDismissRequest = { confirmLogout = false },
             title = { Text("Log out?") },
-            text = { Text("Calls won't sync until you log in again.") },
+            text = { Text("Calls won't sync until you connect this phone again.") },
             confirmButton = {
                 TextButton(onClick = { confirmLogout = false; onLogout() }) { Text("Log out") }
             },

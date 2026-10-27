@@ -7,7 +7,6 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -125,35 +124,51 @@ object ApiClient {
         prefs(context).getString("user_id", null)
 
     // Logout: drops the login only. Keeps last_synced_id and last_agent_id so the
-    // same agent logging back in resumes without losing calls made while logged
-    // out. Keeps device_id too. The next login clears both if the agent changed.
+    // same agent connecting again resumes without losing calls made while logged
+    // out. Keeps device_id too. The next connect clears both if the agent changed.
     fun logout(context: Context) {
         prefs(context).edit()
             .remove("token")
             .remove("user_id")
             .remove("role")
             .remove("session_expired")
+            .remove("device_disconnected")
             .commit()
     }
 
-    /** Login succeeded but the account isn't an agent. Nothing was saved. */
+    /** The code belongs to an account that isn't an agent. Nothing was saved. */
     class NotAgentException(val role: String) : Exception("This app is for agents. Admins use the dashboard.")
+
+    /** 401 from /devices/connect: unknown code, or the agent is disabled. */
+    class InvalidCodeException : Exception("Invalid or inactive connect code")
+
+    /** 429 from /devices/connect: the per-IP rate limit kicked in. */
+    class TooManyAttemptsException : Exception("Too many attempts")
 
     // --- session expiry (server answered 401 on an authenticated request) ---
     class UnauthorizedException : Exception("Session expired")
 
-    // Bumped whenever the session is invalidated, so the UI can switch to login.
+    // Bumped whenever the session is invalidated, so the UI can switch to Connect.
     private val _sessionExpired = MutableStateFlow(0)
     val sessionExpired: StateFlow<Int> = _sessionExpired
 
+    // The backend's distinct 401 for "this token is valid, but the account has
+    // since been connected on another phone". Matched on the detail text, which
+    // auth.py returns verbatim; anything else is an ordinary expired session.
+    private const val DISCONNECTED_DETAIL = "no longer the active device"
+
+    private fun isDisconnectedBody(body: String): Boolean =
+        body.contains(DISCONNECTED_DETAIL, ignoreCase = true)
+
     // Drops only the login (token/user/role). Keeps device_id and the
     // last_synced_id watermark so the same agent resumes where they left off.
-    private fun onUnauthorized(context: Context) {
+    private fun onUnauthorized(context: Context, body: String = "") {
         prefs(context).edit()
             .remove("token")
             .remove("user_id")
             .remove("role")
             .putBoolean("session_expired", true)
+            .putBoolean("device_disconnected", isDisconnectedBody(body))
             .apply()
         _sessionExpired.value++
     }
@@ -161,25 +176,47 @@ object ApiClient {
     fun isSessionExpired(context: Context): Boolean =
         prefs(context).getBoolean("session_expired", false)
 
-    // --- login: sends email + password, gets back a token ---
-    suspend fun login(context: Context, email: String, password: String): Result<String> =
+    /** True when the last 401 was "the account was connected on another phone". */
+    fun isDeviceDisconnected(context: Context): Boolean =
+        prefs(context).getBoolean("device_disconnected", false)
+
+    private val JSON = "application/json; charset=utf-8".toMediaType()
+
+    // --- connect: pairs this phone with an agent's connect code ---
+    // Public endpoint, no email or password. The returned token is bound to the
+    // device row the server creates/rotates here, so connecting the same account
+    // on another phone makes this phone's token 401 ("no longer the active device").
+    // The code is sent as typed: the backend normalises case and separators.
+    suspend fun connect(context: Context, code: String): Result<String> =
         withContext(Dispatchers.IO) {
             try {
-                val body = FormBody.Builder()
-                    .add("username", email)
-                    .add("password", password)
-                    .build()
+                val device = JSONObject().apply {
+                    put("brand", android.os.Build.MANUFACTURER)
+                    put("model", android.os.Build.MODEL)
+                    put("android_version", android.os.Build.VERSION.RELEASE)
+                    // Which SIM is tracked isn't known without reading the call log,
+                    // which needs a permission the agent may not have granted yet.
+                    put("tracked_sim_id", JSONObject.NULL)
+                }
+                val payload = JSONObject().apply {
+                    put("connect_code", code)
+                    put("device", device)
+                }
 
                 val request = Request.Builder()
-                    .url("$BASE_URL/auth/login")
-                    .post(body)
+                    .url("$BASE_URL/devices/connect")
+                    .post(payload.toString().toRequestBody(JSON))
                     .build()
 
                 client.newCall(request).execute().use { response ->
                     val text = response.body?.string().orEmpty()
+                    if (response.code == 401)
+                        return@withContext Result.failure(InvalidCodeException())
+                    if (response.code == 429)
+                        return@withContext Result.failure(TooManyAttemptsException())
                     if (!response.isSuccessful) {
                         return@withContext Result.failure(
-                            Exception("Login failed (${response.code})")
+                            Exception("Connect failed (${response.code})")
                         )
                     }
                     val json = JSONObject(text)
@@ -194,21 +231,24 @@ object ApiClient {
                     }
 
                     val userId = user.getString("id")
+                    val deviceId = json.getString("device_id")
                     val p = prefs(context)
                     val edit = p.edit()
                         .putString("token", token)
                         .putString("user_id", userId)
                         .putString("role", role)
+                        // The server's device row is this phone's device id from now on;
+                        // nothing needs to call /devices/register.
+                        .putString("device_id", deviceId)
                         .remove("session_expired")
+                        .remove("device_disconnected")
                     // Same agent as last time: keep the watermark, so calls made while
-                    // logged out still sync. A different agent (or none remembered):
+                    // disconnected still sync. A different agent (or none remembered):
                     // drop it, so ensureBaseline() starts fresh from now and nobody
-                    // gets the previous agent's calls. Also drop device_id, so the phone
-                    // re-registers under the new agent (heartbeat/recordings route to them).
+                    // gets the previous agent's calls.
                     if (p.getString("last_agent_id", null) != userId) {
                         edit.remove("last_synced_id")
-                        edit.remove("device_id")
-                        Log.i(TAG, "Login: agent changed, watermark + device_id cleared for a fresh start")
+                        Log.i(TAG, "Connect: agent changed, watermark cleared for a fresh start")
                     }
                     edit.putString("last_agent_id", userId)
                     // commit (not apply): must be on disk before the scheduler starts syncing.
@@ -220,9 +260,12 @@ object ApiClient {
             }
         }
 
-    private val JSON = "application/json; charset=utf-8".toMediaType()
-
     // Registers this phone, returns its device_id from the backend.
+    // Normally unused: connect() already stores the device_id the server made, and
+    // both callers only register when none is stored. Kept as a fallback for
+    // sessions that predate the connect flow (they have a token but no device_id).
+    // Safe for a connect-issued token: /devices/register upserts the same device
+    // row with new_session=False, so it never rotates the pairing session.
     suspend fun registerDevice(
         context: Context,
         brand: String,
@@ -245,7 +288,7 @@ object ApiClient {
             client.newCall(request).execute().use { response ->
                 val text = response.body?.string().orEmpty()
                 if (response.code == 401) {
-                    onUnauthorized(context)
+                    onUnauthorized(context, text)
                     return@withContext Result.failure(UnauthorizedException())
                 }
                 if (!response.isSuccessful)
@@ -300,7 +343,7 @@ object ApiClient {
             client.newCall(request).execute().use { response ->
                 val text = response.body?.string().orEmpty()
                 if (response.code == 401) {
-                    onUnauthorized(context)
+                    onUnauthorized(context, text)
                     return@withContext Result.failure(UnauthorizedException())
                 }
                 if (!response.isSuccessful)
@@ -357,7 +400,7 @@ object ApiClient {
                 client.newCall(request).execute().use { response ->
                     val text = response.body?.string().orEmpty()
                     if (response.code == 401) {
-                        onUnauthorized(context)
+                        onUnauthorized(context, text)
                         return@withContext Result.failure(UnauthorizedException())
                     }
                     if (!response.isSuccessful)
@@ -449,7 +492,7 @@ object ApiClient {
 
             client.newCall(request).execute().use { response ->
                 if (response.code == 401) {
-                    onUnauthorized(context)
+                    onUnauthorized(context, response.body?.string().orEmpty())
                     return@withContext Result.failure(UnauthorizedException())
                 }
                 if (!response.isSuccessful)

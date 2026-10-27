@@ -74,7 +74,7 @@ class SyncWorker(
      * Permanent errors (permission revoked, 401, token gone) won't fix themselves
      * by retrying, so stop this run. The periodic schedule still fires next cycle,
      * so it recovers on its own once the user re-grants permission or logs in again.
-     * A 401 already clears the session and flips the UI to login (ApiClient.sessionExpired).
+     * A 401 already clears the session and flips the UI to Connect (ApiClient.sessionExpired).
      * Everything else (no network, timeout, 5xx, Render cold start) is retried.
      */
     private fun onError(ctx: Context, step: String, e: Throwable?): Result {

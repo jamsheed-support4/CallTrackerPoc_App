@@ -7,23 +7,32 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
+/**
+ * Pairs this phone with an agent account using the connect code the admin handed
+ * out. Replaces the old email + password login: the code is the only credential.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LoginScreen(onLoggedIn: () -> Unit) {
+fun ConnectScreen(onConnected: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var email by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
+    var code by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var error by remember {
         mutableStateOf(
-            if (ApiClient.isSessionExpired(context)) "Session expired, please log in again." else null
+            when {
+                ApiClient.isDeviceDisconnected(context) ->
+                    "This phone was disconnected because the account was connected on another device."
+                ApiClient.isSessionExpired(context) ->
+                    "Session expired, please connect again."
+                else -> null
+            }
         )
     }
 
@@ -35,29 +44,23 @@ fun LoginScreen(onLoggedIn: () -> Unit) {
     ) {
         Text("Call Tracker", style = MaterialTheme.typography.headlineMedium)
         Text(
-            "Sign in to sync your calls",
+            "Enter the connect code from your admin to link this phone.",
             style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.padding(top = 4.dp, bottom = 24.dp),
         )
 
         OutlinedTextField(
-            value = email,
-            onValueChange = { email = it },
-            label = { Text("Email") },
+            value = code,
+            // Codes are uppercase; typing lowercase shouldn't look like a mistake.
+            // (The backend is forgiving about case and separators either way.)
+            onValueChange = { code = it.uppercase() },
+            label = { Text("Connect code") },
+            placeholder = { Text("DIAL-XXXX-XXXX-XXXX") },
             singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        Spacer(Modifier.height(12.dp))
-
-        OutlinedTextField(
-            value = password,
-            onValueChange = { password = it },
-            label = { Text("Password") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.Characters,
+                imeAction = ImeAction.Done,
+            ),
             modifier = Modifier.fillMaxWidth(),
         )
 
@@ -73,25 +76,30 @@ fun LoginScreen(onLoggedIn: () -> Unit) {
                 error = null
                 loading = true
                 scope.launch {
-                    val result = ApiClient.login(context, email.trim().lowercase(), password)
+                    val result = ApiClient.connect(context, code.trim())
                     loading = false
-                    // login() only succeeds for role "agent"; anything else saved nothing.
+                    // connect() only succeeds for role "agent"; anything else saved nothing.
                     result.fold(
-                        onSuccess = { onLoggedIn() },
+                        onSuccess = { onConnected() },
                         onFailure = {
-                            error = if (it is ApiClient.NotAgentException) {
-                                "This app is for agents. Admins use the dashboard."
-                            } else {
-                                "Incorrect email or password, or server unreachable"
+                            error = when (it) {
+                                is ApiClient.InvalidCodeException ->
+                                    "Invalid or inactive connect code"
+                                is ApiClient.TooManyAttemptsException ->
+                                    "Too many attempts, try again in a few minutes"
+                                is ApiClient.NotAgentException ->
+                                    "This app is for agents. Admins use the dashboard."
+                                else ->
+                                    "Couldn't reach the server. Check your connection and tap Connect again."
                             }
                         },
                     )
                 }
             },
-            enabled = !loading && email.isNotBlank() && password.isNotBlank(),
+            enabled = !loading && code.isNotBlank(),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text(if (loading) "Signing in…" else "Sign in")
+            Text(if (loading) "Connecting…" else "Connect")
         }
 
         // The backend sleeps when idle and can take up to ~60s to wake.
