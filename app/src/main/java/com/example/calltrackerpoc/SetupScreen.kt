@@ -51,6 +51,8 @@ data class SetupStatus(
     val folders: List<File>,
     /** The hand-picked folder as stored - set even when it no longer exists. */
     val customFolderPath: String? = null,
+    /** The one folder the screen shows in automatic mode. Display only. */
+    val activeFolder: File? = null,
 ) {
     val folderFound: Boolean get() = folders.isNotEmpty()
 
@@ -64,13 +66,16 @@ data class SetupStatus(
 /** Folder scan needs file access and touches the disk, so it runs on IO. */
 suspend fun checkSetupStatus(context: Context): SetupStatus {
     val files = hasAllFilesAccess(context)
-    val folders = if (files) withContext(Dispatchers.IO) { RecordingFinder.foldersFound(context) } else emptyList()
+    val scan = if (files) withContext(Dispatchers.IO) {
+        RecordingFinder.foldersFound(context) to RecordingFinder.activeFolder(context)
+    } else emptyList<File>() to null
     return SetupStatus(
         callLog = hasCallLogPermission(context),
         files = files,
         batteryExempt = isIgnoringBatteryOptimizations(context),
-        folders = folders,
+        folders = scan.first,
         customFolderPath = ApiClient.getCustomRecordingFolder(context),
+        activeFolder = scan.second,
     )
 }
 
@@ -187,7 +192,10 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
                     ok = s.folderFound,
                     label = "Recording folder detected",
                     note = when {
-                        s.folderFound -> s.folders.joinToString { it.path.removePrefix(rootPath) }
+                        customPath != null && !s.customFolderMissing ->
+                            "Selected: " + customPath.removePrefix(rootPath)
+                        s.activeFolder != null ->
+                            "Automatic: " + s.activeFolder.path.removePrefix(rootPath)
                         !s.files -> "Needs file access first."
                         else -> "Turn on auto call recording in your dialer and make a test call."
                     },
@@ -215,7 +223,7 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
                             },
                             enabled = s.files,
                         ) {
-                            Text(if (s.folderFound || customPath != null) "Change" else "Choose folder manually")
+                            Text(if (customPath != null) "Change" else "Choose folder")
                         }
                         if (customPath != null) {
                             OutlinedButton(onClick = {

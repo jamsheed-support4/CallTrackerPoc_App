@@ -76,6 +76,22 @@ object RecordingFinder {
         (listOfNotNull(customFolder(context)) + candidateFolders.map { File(root, it) }.filter { it.isDirectory })
             .distinctBy { it.absolutePath }
 
+    /**
+     * The folder worth showing as "the" recording folder on the Setup screen:
+     * the one holding the most recently modified audio file, or, when none of
+     * them holds any audio yet, the first existing folder in priority order.
+     *
+     * Display only — scanning still searches every folder in [foldersFound].
+     * Touches the disk, so call it off the main thread.
+     */
+    fun activeFolder(context: Context): File? {
+        val folders = foldersFound(context)
+        val newest = folders
+            .mapNotNull { folder -> scan(folder).maxOfOrNull { it.lastModified() }?.let { folder to it } }
+            .maxByOrNull { (_, modified) -> modified }
+        return newest?.first ?: folders.firstOrNull()
+    }
+
     /** All audio files inside the recording folders. */
     fun listRecordings(context: Context): List<File> =
         foldersFound(context).flatMap { scan(it) }.distinct()
