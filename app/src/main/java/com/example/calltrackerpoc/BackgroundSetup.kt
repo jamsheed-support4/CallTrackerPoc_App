@@ -101,15 +101,15 @@ fun requestIgnoreBatteryOptimizations(context: Context) {
  */
 enum class PhoneBrand(val note: String?, val autostartScreens: List<ComponentName>) {
     XIAOMI(
-        "Xiaomi / Redmi / Poco: Security app → Manage apps → Permissions → Autostart → turn on Call Tracker. " +
-            "Also: Settings → Apps → Call Tracker → Battery saver → No restrictions.",
+        "Xiaomi / Redmi / Poco: Security app → Manage apps → Permissions → Autostart → turn on Dialync. " +
+            "Also: Settings → Apps → Dialync → Battery saver → No restrictions.",
         listOf(
             ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
             ComponentName("com.miui.securitycenter", "com.miui.powercenter.PowerSettings"),
         ),
     ),
     OPPO(
-        "Oppo / Realme / OnePlus: Settings → Apps → App management → Call Tracker → turn on Auto launch (or Allow auto-start), " +
+        "Oppo / Realme / OnePlus: Settings → Apps → App management → Dialync → turn on Auto launch (or Allow auto-start), " +
             "then Battery usage → Allow background activity.",
         listOf(
             ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
@@ -119,8 +119,8 @@ enum class PhoneBrand(val note: String?, val autostartScreens: List<ComponentNam
         ),
     ),
     VIVO(
-        "Vivo / iQOO: i Manager → App manager → Autostart manager → turn on Call Tracker. " +
-            "Also: Settings → Battery → Background power consumption → allow Call Tracker.",
+        "Vivo / iQOO: i Manager → App manager → Autostart manager → turn on Dialync. " +
+            "Also: Settings → Battery → Background power consumption → allow Dialync.",
         listOf(
             ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"),
             ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager"),
@@ -129,7 +129,7 @@ enum class PhoneBrand(val note: String?, val autostartScreens: List<ComponentNam
     ),
     // No autostart toggle on these; the battery exemption above covers them.
     SAMSUNG(
-        "Samsung: also make sure Call Tracker isn't in Battery → Background usage limits → Sleeping / Deep sleeping apps.",
+        "Samsung: also make sure Dialync isn't in Battery → Background usage limits → Sleeping / Deep sleeping apps.",
         emptyList(),
     ),
     OTHER(null, emptyList());
