@@ -1,5 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <style name="Theme.CallTrackerPoc" parent="android:Theme.Material.Light.NoActionBar" />
+    <!--
+      The window theme only has to cover the gap before Compose's first frame:
+      without a brand windowBackground the app flashes the framework's white.
+      Everything visible after that frame is themed by DialyncTheme in Compose.
+    -->
+    <style name="Theme.Dialync" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/dialync_surface</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <!-- Brand surface is light, so the status bar needs dark icons. -->
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+
 </resources>
