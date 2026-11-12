@@ -19,17 +19,20 @@ class SyncWorker(
 
         // Report in every cycle, even with no new calls. Best-effort only:
         // a failure is logged and never affects the sync or the watermark.
+        // A 401/403 here means the admin disconnected this phone: stop right away.
         ApiClient.heartbeat(ctx).onFailure { e ->
+            if (e is ApiClient.UnauthorizedException) return onError(ctx, "heartbeat", e)
             Log.w("SyncWorker", "Heartbeat failed: ${e.message}")
         }
 
         return try {
-            // First run ever: start from now, don't upload the existing call history.
-            // Until the call log is readable there's no baseline, so don't sync;
+            // No marker yet: resume from the server's time, or start from now.
+            // Until the call log is readable there's no marker, so don't sync;
             // the next periodic run tries again.
             when (CallSync.ensureBaseline(ctx)) {
                 CallSync.Baseline.NotReadable -> return Result.success()
-                is CallSync.Baseline.JustSet -> return Result.success()  // first run: sync nothing
+                is CallSync.Baseline.JustSet -> return Result.success()  // start from now: sync nothing
+                is CallSync.Baseline.Resumed -> Unit  // backlog since resume_from: sync it now
                 CallSync.Baseline.Exists -> Unit
             }
 
@@ -71,16 +74,24 @@ class SyncWorker(
     }
 
     /**
-     * Permanent errors (permission revoked, 401, token gone) won't fix themselves
-     * by retrying, so stop this run. The periodic schedule still fires next cycle,
-     * so it recovers on its own once the user re-grants permission or logs in again.
-     * A 401 already clears the session and flips the UI to Connect (ApiClient.sessionExpired).
+     * Permanent errors (permission revoked, 401/403, token gone) won't fix themselves
+     * by retrying, so stop this run without Result.retry().
+     * - Permission revoked: the periodic schedule still fires next cycle, so it
+     *   recovers on its own once the user re-grants permission.
+     * - 401/403 / token gone: the admin disconnected this phone. ApiClient already
+     *   cleared the token, stored the flag the UI reads, and cancelled the periodic
+     *   work; stop() here again makes sure nothing keeps retrying. The next connect
+     *   schedules sync again.
      * Everything else (no network, timeout, 5xx, Render cold start) is retried.
      */
     private fun onError(ctx: Context, step: String, e: Throwable?): Result {
-        val permanent = e is SecurityException ||
-            e is ApiClient.UnauthorizedException ||
-            ApiClient.getToken(ctx) == null
+        val disconnected = e is ApiClient.UnauthorizedException || ApiClient.getToken(ctx) == null
+        if (disconnected) {
+            Log.e(TAG, "Disconnected by admin at $step, stopping background sync: $e")
+            SyncScheduler.stop(ctx)
+            return Result.failure()
+        }
+        val permanent = e is SecurityException
         return if (permanent) {
             Log.e(TAG, "Permanent failure at $step, not retrying: $e")
             Result.failure()

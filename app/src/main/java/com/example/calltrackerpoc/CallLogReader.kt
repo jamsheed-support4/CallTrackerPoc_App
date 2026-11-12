@@ -67,6 +67,24 @@ object CallLogReader {
     }
 
     /**
+     * Highest _ID among calls with date <= [millis], or null if there is none.
+     * Used to turn a server resume time into a sync marker. Throws
+     * SecurityException without permission.
+     */
+    fun maxIdAtOrBefore(context: Context, millis: Long): Long? {
+        context.contentResolver.query(
+            CallLog.Calls.CONTENT_URI,
+            arrayOf(CallLog.Calls._ID),
+            "${CallLog.Calls.DATE} <= ?",
+            arrayOf(millis.toString()),
+            "${CallLog.Calls._ID} DESC",
+        )?.use { c ->
+            if (c.moveToFirst()) return c.getLong(c.getColumnIndexOrThrow(CallLog.Calls._ID))
+        }
+        return null
+    }
+
+    /**
      * For DISPLAY only (the on-screen list): calls newer than [afterId], newest
      * first by date, capped at [limit]. Not used by sync.
      */

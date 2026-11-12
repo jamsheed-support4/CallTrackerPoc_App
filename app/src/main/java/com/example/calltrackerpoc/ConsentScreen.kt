@@ -19,7 +19,7 @@ import androidx.compose.ui.unit.dp
 
 /**
  * One-time notice telling the agent that call activity is collected.
- * Acknowledgement is stored per user in its own prefs file, so logout
+ * Acknowledgement is stored per user in its own prefs file, so a disconnect
  * doesn't clear it, but a different agent on the same phone still sees it.
  */
 object Consent {

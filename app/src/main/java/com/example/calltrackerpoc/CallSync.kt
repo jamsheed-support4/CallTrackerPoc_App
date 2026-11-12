@@ -17,18 +17,27 @@ object CallSync {
     sealed interface Baseline {
         /** A real watermark already exists — safe to sync. */
         data object Exists : Baseline
-        /** Baseline was set just now. Sync nothing this run (first run). */
+        /** Baseline was set just now ("start from now"). Sync nothing this run. */
         data class JustSet(val id: Long) : Baseline
+        /**
+         * Marker was set from the server's resume_from just now: every call after
+         * that time is pending. Safe to sync right away (in pages).
+         */
+        data class Resumed(val fromMillis: Long, val id: Long) : Baseline
         /** Call log can't be read yet. No baseline saved; don't sync. */
         data object NotReadable : Baseline
     }
 
     /**
-     * First run only ("start from now"): if no real watermark exists, set it to
-     * the current highest call-log _ID so existing calls are never synced.
+     * Runs only while no marker exists (first run, or after connecting with no
+     * marker for this agent). Two ways to set it:
+     *  - a resume time from connect is pending: marker = highest _ID whose date
+     *    <= resume time (0 if none), so every later call uploads;
+     *  - otherwise "start from now": marker = current highest _ID, so existing
+     *    calls are never synced.
      * Only does so when the call log is actually readable (permission granted
-     * AND maxId > 0); otherwise saves nothing, so a 0 baseline can't happen.
-     * Never runs again once a watermark exists (it survives logout/re-login).
+     * AND maxId > 0); otherwise saves nothing (and keeps the pending resume).
+     * Never runs again once a marker exists (it survives disconnect/re-connect).
      */
     suspend fun ensureBaseline(context: Context): Baseline = withContext(Dispatchers.IO) {
         if (ApiClient.hasLastSyncedId(context)) return@withContext Baseline.Exists
@@ -47,8 +56,22 @@ object CallSync {
             return@withContext Baseline.NotReadable
         }
 
+        val resumeFrom = ApiClient.getResumeFrom(context)
+        if (resumeFrom != null) {
+            val marker = try {
+                CallLogReader.maxIdAtOrBefore(context, resumeFrom) ?: 0L
+            } catch (e: SecurityException) {
+                return@withContext Baseline.NotReadable
+            }
+            // Keep resume_from: syncPending filters the backlog by date until caught up.
+            val saved = ApiClient.commitLastSyncedId(context, marker, keepResumeFrom = true)
+            Log.i(TAG, "resume from ${java.time.Instant.ofEpochMilli(resumeFrom)}, marker $marker " +
+                "(savedToDisk=$saved). Calls with _ID > $marker and date > resume_from will be synced.")
+            return@withContext Baseline.Resumed(resumeFrom, marker)
+        }
+
         val saved = ApiClient.commitLastSyncedId(context, maxId)
-        Log.i(TAG, "First-run baseline set: last_synced_id=$maxId " +
+        Log.i(TAG, "baseline now: last_synced_id=$maxId " +
             "(callLogReadable=true, permission=$permission, savedToDisk=$saved). " +
             "Calls with _ID <= $maxId will not be synced.")
         Baseline.JustSet(maxId)
@@ -77,7 +100,12 @@ object CallSync {
             return Result.success(0)
         }
 
+        // Set while a resume backlog is in progress: calls dated <= it are skipped,
+        // even with an _ID above the marker (restored call log on a new phone).
+        val resumeFrom = ApiClient.getResumeFrom(context)
+
         var total = 0
+        var skipped = 0
         try {
             var lastId = ApiClient.getLastSyncedId(context)
             while (true) {
@@ -86,10 +114,15 @@ object CallSync {
                 }
                 if (page.isEmpty()) break
 
-                val needIds = ApiClient.syncCalls(context, deviceId, userId, page)
-                    .getOrElse { return Result.failure(it) }
+                val toSend = if (resumeFrom == null) page else page.filter { it.startedAt > resumeFrom }
+                skipped += page.size - toSend.size
 
-                onPageSynced(page, needIds)
+                // A page of only skipped calls sends nothing, but the marker still moves past it.
+                if (toSend.isNotEmpty()) {
+                    val needIds = ApiClient.syncCalls(context, deviceId, userId, toSend)
+                        .getOrElse { return Result.failure(it) }
+                    onPageSynced(toSend, needIds)
+                }
 
                 // Page is ascending by _ID, so the last entry is the highest.
                 // Never move the watermark backwards (e.g. worker and button racing).
@@ -98,9 +131,15 @@ object CallSync {
                     ApiClient.saveLastSyncedId(context, pageMax)
                 }
                 lastId = pageMax
-                total += page.size
+                total += toSend.size
 
                 if (page.size < CallLogReader.DEFAULT_LIMIT) break  // caught up
+            }
+            // Caught up with no failure: the resume backlog is done, stop filtering.
+            if (resumeFrom != null) {
+                ApiClient.clearResumeFrom(context)
+                Log.i(TAG, "Resume backlog fully synced (skipped $skipped calls dated <= " +
+                    "${java.time.Instant.ofEpochMilli(resumeFrom)}); resume_from cleared")
             }
         } catch (e: CancellationException) {
             throw e

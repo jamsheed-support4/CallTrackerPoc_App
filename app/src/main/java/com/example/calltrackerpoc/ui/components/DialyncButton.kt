@@ -30,7 +30,7 @@ enum class ButtonVariant {
     Secondary,
     /** Low-emphasis actions. No container. */
     Tertiary,
-    /** Logging out, disconnecting, anything the agent can't undo. */
+    /** Anything the agent can't undo. */
     Destructive,
 }
 
@@ -118,7 +118,7 @@ private fun DialyncButtonPreview() {
             DialyncButton("Connecting", {}, loading = true)
             DialyncButton("Choose folder", {}, variant = ButtonVariant.Secondary)
             DialyncButton("Re-check", {}, variant = ButtonVariant.Tertiary)
-            DialyncButton("Log out", {}, variant = ButtonVariant.Destructive)
+            DialyncButton("Remove folder", {}, variant = ButtonVariant.Destructive)
             DialyncButton("Sync", {}, enabled = false)
         }
     }

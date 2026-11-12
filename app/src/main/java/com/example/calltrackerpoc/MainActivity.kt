@@ -20,9 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.TextButton
 import androidx.compose.ui.Alignment
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -70,10 +68,24 @@ class MainActivity : ComponentActivity() {
                 var loggedIn by remember {
                     mutableStateOf(ApiClient.getToken(this@MainActivity) != null)
                 }
-                // A 401 anywhere (incl. background sync) clears the token; drop to Connect.
+                // A 401/403 anywhere clears the token; drop to Connect. In the background
+                // worker that leaves a stored flag, picked up on the next resume.
                 val sessionExpired by ApiClient.sessionExpired.collectAsState()
                 LaunchedEffect(sessionExpired, resumeTick.intValue) {
                     if (ApiClient.getToken(this@MainActivity) == null) loggedIn = false
+                }
+                // On open / back to foreground: heartbeat right away, so an admin
+                // disconnect shows up now instead of at the next background sync.
+                // Runs off the main thread (heartbeat switches to IO), no spinner.
+                // A 401/403 clears the token and bumps sessionExpired, which drops
+                // to ConnectScreen via the effect above; network errors are ignored.
+                LaunchedEffect(resumeTick.intValue) {
+                    // Tick 0 is pre-onResume; onResume always follows and bumps it,
+                    // so skip it to avoid two heartbeats on a cold start.
+                    if (resumeTick.intValue == 0) return@LaunchedEffect
+                    if (ApiClient.getToken(applicationContext) != null) {
+                        ApiClient.heartbeat(applicationContext)
+                    }
                 }
                 // One-time consent notice, re-checked on each connect (stored per user).
                 var consented by remember(loggedIn) {
@@ -91,16 +103,9 @@ class MainActivity : ComponentActivity() {
                         consented = true
                     })
                 } else if (loggedIn) {
-                    PocScreen(
-                        resumeTick.intValue,
-                        onLogout = {
-                            // Stop background sync, drop the login (watermark and last
-                            // agent are kept; the next connect decides about re-baselining).
-                            SyncScheduler.stop(applicationContext)
-                            ApiClient.logout(applicationContext)
-                            loggedIn = false
-                        },
-                    )
+                    // No way to disconnect from the app: only the admin can, and the
+                    // server's 401/403 then drops this screen back to Connect.
+                    PocScreen(resumeTick.intValue)
                 } else {
                     ConnectScreen(onConnected = { loggedIn = true })
                 }
@@ -117,23 +122,8 @@ class MainActivity : ComponentActivity() {
 data class CallRow(val call: CallEntry, val recording: File?)
 
 @Composable
-fun PocScreen(resumeTick: Int, onLogout: () -> Unit) {
+fun PocScreen(resumeTick: Int) {
     val context = LocalContext.current
-    var confirmLogout by remember { mutableStateOf(false) }
-
-    if (confirmLogout) {
-        AlertDialog(
-            onDismissRequest = { confirmLogout = false },
-            title = { Text("Log out?") },
-            text = { Text("Calls won't sync until you connect this phone again.") },
-            confirmButton = {
-                TextButton(onClick = { confirmLogout = false; onLogout() }) { Text("Log out") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmLogout = false }) { Text("Cancel") }
-            },
-        )
-    }
 
     var hasCallLog by remember { mutableStateOf(hasCallLogPermission(context)) }
     var hasFiles by remember { mutableStateOf(hasAllFilesAccess(context)) }
@@ -188,7 +178,6 @@ fun PocScreen(resumeTick: Int, onLogout: () -> Unit) {
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = { confirmLogout = true }) { Text("Log out") }
             }
 
             // Permissions + battery + folder checks live on the Setup screen; this button
@@ -254,7 +243,7 @@ fun PocScreen(resumeTick: Int, onLogout: () -> Unit) {
                                 )
                             }
 
-                            // First run ever: start from now, don't upload the existing call history.
+                            // No marker yet: resume from the server's time, or start from now.
                             // Must finish before any sync; nothing syncs until it succeeds.
                             when (CallSync.ensureBaseline(context)) {
                                 CallSync.Baseline.NotReadable -> {
@@ -266,6 +255,7 @@ fun PocScreen(resumeTick: Int, onLogout: () -> Unit) {
                                     syncMsg = "Sync started — only calls from now on will be sent ✓"
                                     return@launch
                                 }
+                                is CallSync.Baseline.Resumed -> Unit  // sync the backlog now
                                 CallSync.Baseline.Exists -> Unit
                             }
 
@@ -295,7 +285,10 @@ fun PocScreen(resumeTick: Int, onLogout: () -> Unit) {
                                     else "Synced $total calls, uploaded $uploaded recordings ✓"
                                 },
                                 onFailure = {
-                                    if (it is SecurityException) {
+                                    if (it is ApiClient.UnauthorizedException) {
+                                        // Token already cleared; the screen switches to Connect.
+                                        syncMsg = null
+                                    } else if (it is SecurityException) {
                                         // Permission revoked since the button was enabled.
                                         hasCallLog = false
                                         syncMsg = "Call log permission needed"

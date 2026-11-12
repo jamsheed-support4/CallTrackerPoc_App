@@ -26,14 +26,13 @@ fun ConnectScreen(onConnected: () -> Unit) {
     var code by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var error by remember {
+        // Set when the server rejected the token (401/403), from the UI or the
+        // background worker: the admin disabled the agent, regenerated the code,
+        // or connected the account on another phone.
         mutableStateOf(
-            when {
-                ApiClient.isDeviceDisconnected(context) ->
-                    "This phone was disconnected because the account was connected on another device."
-                ApiClient.isSessionExpired(context) ->
-                    "Session expired, please connect again."
-                else -> null
-            }
+            if (ApiClient.isDisconnectedByAdmin(context))
+                "This phone was disconnected by your admin. Enter a new connect code to continue."
+            else null
         )
     }
 

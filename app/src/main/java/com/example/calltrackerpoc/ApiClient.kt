@@ -108,7 +108,7 @@ object ApiClient {
             Log.i(TAG, "Migrated ${old.size} values to encrypted prefs")
         }
         // Installs from before the last-agent rule: the logged-in agent counts as the
-        // last agent, so their next login (e.g. after a 401) keeps the watermark.
+        // last agent, so their next connect (e.g. after a 401/403) keeps the watermark.
         if (secure.getString("last_agent_id", null) == null) {
             secure.getString("user_id", null)?.let {
                 secure.edit().putString("last_agent_id", it).commit()
@@ -123,19 +123,6 @@ object ApiClient {
     fun getUserId(context: Context): String? =
         prefs(context).getString("user_id", null)
 
-    // Logout: drops the login only. Keeps last_synced_id and last_agent_id so the
-    // same agent connecting again resumes without losing calls made while logged
-    // out. Keeps device_id too. The next connect clears both if the agent changed.
-    fun logout(context: Context) {
-        prefs(context).edit()
-            .remove("token")
-            .remove("user_id")
-            .remove("role")
-            .remove("session_expired")
-            .remove("device_disconnected")
-            .commit()
-    }
-
     /** The code belongs to an account that isn't an agent. Nothing was saved. */
     class NotAgentException(val role: String) : Exception("This app is for agents. Admins use the dashboard.")
 
@@ -145,47 +132,52 @@ object ApiClient {
     /** 429 from /devices/connect: the per-IP rate limit kicked in. */
     class TooManyAttemptsException : Exception("Too many attempts")
 
-    // --- session expiry (server answered 401 on an authenticated request) ---
-    class UnauthorizedException : Exception("Session expired")
+    // --- admin disconnect (server answered 401/403 on an authenticated request) ---
+    // Agents can't disconnect themselves; the admin does it by disabling the agent,
+    // regenerating the connect code, or connecting the account on another phone.
+    // The server then rejects this phone's token with 401 or 403.
+    class UnauthorizedException : Exception("Disconnected by admin")
 
     // Bumped whenever the session is invalidated, so the UI can switch to Connect.
     private val _sessionExpired = MutableStateFlow(0)
     val sessionExpired: StateFlow<Int> = _sessionExpired
 
-    // The backend's distinct 401 for "this token is valid, but the account has
-    // since been connected on another phone". Matched on the detail text, which
-    // auth.py returns verbatim; anything else is an ordinary expired session.
-    private const val DISCONNECTED_DETAIL = "no longer the active device"
+    private fun isUnauthorized(code: Int): Boolean = code == 401 || code == 403
 
-    private fun isDisconnectedBody(body: String): Boolean =
-        body.contains(DISCONNECTED_DETAIL, ignoreCase = true)
+    // Stored flag (key name kept from older versions) so the UI shows the admin
+    // message next time it opens, even when the background worker hit the 401/403.
+    private const val ADMIN_DISCONNECTED = "session_expired"
 
-    // Drops only the login (token/user/role). Keeps device_id and the
-    // last_synced_id watermark so the same agent resumes where they left off.
-    private fun onUnauthorized(context: Context, body: String = "") {
+    // Drops only the login (token/user/role) and sets the flag. Also cancels the
+    // periodic sync so nothing keeps retrying with a dead token; the next connect
+    // schedules it again. Keeps device_id and the last_synced_id watermark so the
+    // same agent resumes where they left off.
+    private fun onUnauthorized(context: Context, code: Int) {
         prefs(context).edit()
             .remove("token")
             .remove("user_id")
             .remove("role")
-            .putBoolean("session_expired", true)
-            .putBoolean("device_disconnected", isDisconnectedBody(body))
-            .apply()
+            .putBoolean(ADMIN_DISCONNECTED, true)
+            .commit()
+        Log.w(TAG, "Server answered $code: token cleared, phone disconnected by admin")
+        try {
+            SyncScheduler.stop(context.applicationContext)
+        } catch (e: Exception) {
+            Log.w(TAG, "Couldn't cancel background sync after disconnect", e)
+        }
         _sessionExpired.value++
     }
 
-    fun isSessionExpired(context: Context): Boolean =
-        prefs(context).getBoolean("session_expired", false)
-
-    /** True when the last 401 was "the account was connected on another phone". */
-    fun isDeviceDisconnected(context: Context): Boolean =
-        prefs(context).getBoolean("device_disconnected", false)
+    /** True after the server rejected this phone's token (until the next connect). */
+    fun isDisconnectedByAdmin(context: Context): Boolean =
+        prefs(context).getBoolean(ADMIN_DISCONNECTED, false)
 
     private val JSON = "application/json; charset=utf-8".toMediaType()
 
     // --- connect: pairs this phone with an agent's connect code ---
     // Public endpoint, no email or password. The returned token is bound to the
     // device row the server creates/rotates here, so connecting the same account
-    // on another phone makes this phone's token 401 ("no longer the active device").
+    // on another phone makes this phone's token 401/403.
     // The code is sent as typed: the backend normalises case and separators.
     suspend fun connect(context: Context, code: String): Result<String> =
         withContext(Dispatchers.IO) {
@@ -240,15 +232,38 @@ object ApiClient {
                         // The server's device row is this phone's device id from now on;
                         // nothing needs to call /devices/register.
                         .putString("device_id", deviceId)
-                        .remove("session_expired")
-                        .remove("device_disconnected")
-                    // Same agent as last time: keep the watermark, so calls made while
-                    // disconnected still sync. A different agent (or none remembered):
-                    // drop it, so ensureBaseline() starts fresh from now and nobody
-                    // gets the previous agent's calls.
-                    if (p.getString("last_agent_id", null) != userId) {
-                        edit.remove("last_synced_id")
-                        Log.i(TAG, "Connect: agent changed, watermark cleared for a fresh start")
+                        .remove(ADMIN_DISCONNECTED)
+                        .remove("device_disconnected")  // pre-1.2.0 flag, no longer used
+                    // Sync marker rules:
+                    //  - same agent with an existing marker: keep it, so calls made while
+                    //    disconnected still sync;
+                    //  - different agent: drop it and start from now, so nobody gets the
+                    //    previous agent's calls (resume_from is not used);
+                    //  - no marker for this agent (fresh install, cleared data, new phone):
+                    //    remember resume_from if the server sent one; ensureBaseline()
+                    //    turns it into a marker once the call log is readable. Without
+                    //    resume_from, start from now.
+                    val lastAgent = p.getString("last_agent_id", null)
+                    val resumeRaw = json.optStringOrNull("resume_from")
+                    val resumeFrom = parseServerTime(resumeRaw)
+                    if (resumeRaw != null && resumeFrom == null)
+                        Log.w(TAG, "Connect: unparseable resume_from=$resumeRaw, ignoring")
+                    when {
+                        lastAgent != null && lastAgent != userId -> {
+                            clearMarker(edit)
+                            Log.i(TAG, "Connect: agent changed, marker cleared -> baseline now")
+                        }
+                        lastAgent == userId && hasLastSyncedId(context) -> {
+                            // Marker and any active resume filter (backlog not finished)
+                            // are kept; the new resume_from is not used.
+                            Log.i(TAG, "Connect: same agent, keeping marker ${getLastSyncedId(context)}")
+                        }
+                        else -> {
+                            clearMarker(edit)
+                            if (resumeFrom != null) edit.putLong(RESUME_FROM, resumeFrom)
+                            Log.i(TAG, "Connect: no marker for this agent, resume_from=$resumeRaw" +
+                                if (resumeFrom != null) " (applied at baseline)" else " -> baseline now")
+                        }
                     }
                     edit.putString("last_agent_id", userId)
                     // commit (not apply): must be on disk before the scheduler starts syncing.
@@ -287,8 +302,8 @@ object ApiClient {
 
             client.newCall(request).execute().use { response ->
                 val text = response.body?.string().orEmpty()
-                if (response.code == 401) {
-                    onUnauthorized(context, text)
+                if (isUnauthorized(response.code)) {
+                    onUnauthorized(context, response.code)
                     return@withContext Result.failure(UnauthorizedException())
                 }
                 if (!response.isSuccessful)
@@ -342,8 +357,8 @@ object ApiClient {
 
             client.newCall(request).execute().use { response ->
                 val text = response.body?.string().orEmpty()
-                if (response.code == 401) {
-                    onUnauthorized(context, text)
+                if (isUnauthorized(response.code)) {
+                    onUnauthorized(context, response.code)
                     return@withContext Result.failure(UnauthorizedException())
                 }
                 if (!response.isSuccessful)
@@ -370,6 +385,10 @@ object ApiClient {
                 .build()
 
             client.newCall(request).execute().use { response ->
+                if (isUnauthorized(response.code)) {
+                    onUnauthorized(context, response.code)
+                    return@withContext Result.failure(UnauthorizedException())
+                }
                 if (!response.isSuccessful)
                     return@withContext Result.failure(Exception("Heartbeat failed (${response.code})"))
                 Result.success(Unit)
@@ -399,8 +418,8 @@ object ApiClient {
 
                 client.newCall(request).execute().use { response ->
                     val text = response.body?.string().orEmpty()
-                    if (response.code == 401) {
-                        onUnauthorized(context, text)
+                    if (isUnauthorized(response.code)) {
+                        onUnauthorized(context, response.code)
                         return@withContext Result.failure(UnauthorizedException())
                     }
                     if (!response.isSuccessful)
@@ -491,8 +510,8 @@ object ApiClient {
                 .build()
 
             client.newCall(request).execute().use { response ->
-                if (response.code == 401) {
-                    onUnauthorized(context, response.body?.string().orEmpty())
+                if (isUnauthorized(response.code)) {
+                    onUnauthorized(context, response.code)
                     return@withContext Result.failure(UnauthorizedException())
                 }
                 if (!response.isSuccessful)
@@ -504,17 +523,52 @@ object ApiClient {
         }
     }
 
-    // True once a real watermark exists (first-run baseline or a sync). A stored
+    // last_synced_id is the sync marker: every call with _ID > it gets uploaded.
+    // MARKER_SET marks a deliberate marker of 0 (resume_from older than every call
+    // on this phone: upload the whole log). RESUME_FROM is the resume time (epoch
+    // millis) from connect. Before a marker exists it is pending, waiting for
+    // ensureBaseline() to turn it into a marker. After that it is a date filter:
+    // syncPending() skips calls dated <= it (e.g. from a call log restored onto a
+    // new phone, whose _IDs can sit above the marker), and clears it once the
+    // backlog is fully synced.
+    private const val MARKER_SET = "last_synced_id_set"
+    private const val RESUME_FROM = "resume_from_ms"
+
+    private fun clearMarker(edit: SharedPreferences.Editor) {
+        edit.remove("last_synced_id").remove(MARKER_SET).remove(RESUME_FROM)
+    }
+
+    // True once a real marker exists (baseline, resume or a sync). A plain stored
     // 0 counts as "never initialised": it can only come from a baseline taken
     // while the call log was unreadable, and syncing from 0 would upload the
-    // whole history.
-    fun hasLastSyncedId(context: Context): Boolean =
-        prefs(context).getLong("last_synced_id", 0L) > 0L
+    // whole history. A 0 set on purpose by a resume carries MARKER_SET.
+    fun hasLastSyncedId(context: Context): Boolean {
+        val p = prefs(context)
+        return p.getLong("last_synced_id", 0L) > 0L || p.getBoolean(MARKER_SET, false)
+    }
 
-    // Synchronous write, used for the first-run baseline so it is on disk
+    /** Resume time from the last connect (epoch millis), or null. See RESUME_FROM. */
+    fun getResumeFrom(context: Context): Long? {
+        val p = prefs(context)
+        return if (p.contains(RESUME_FROM)) p.getLong(RESUME_FROM, 0L) else null
+    }
+
+    /** The resume backlog is fully synced: stop filtering by date. */
+    fun clearResumeFrom(context: Context) {
+        prefs(context).edit().remove(RESUME_FROM).commit()
+    }
+
+    // Synchronous write, used for the baseline / resume marker so it is on disk
     // before anything syncs (a process kill can't lose it and re-baseline later).
-    fun commitLastSyncedId(context: Context, id: Long): Boolean =
-        prefs(context).edit().putLong("last_synced_id", id).commit()
+    // A resume keeps RESUME_FROM as the date filter for the backlog; a
+    // "start from now" baseline drops it.
+    fun commitLastSyncedId(context: Context, id: Long, keepResumeFrom: Boolean = false): Boolean {
+        val edit = prefs(context).edit()
+            .putLong("last_synced_id", id)
+            .putBoolean(MARKER_SET, true)
+        if (!keepResumeFrom) edit.remove(RESUME_FROM)
+        return edit.commit()
+    }
 
     fun getLastSyncedId(context: Context): Long =
         prefs(context).getLong("last_synced_id", 0L)
@@ -526,7 +580,7 @@ object ApiClient {
     // --- recording folder chosen by hand (device-level) ---
     // Absolute path on primary storage, picked on the Setup screen when
     // auto-detection misses this phone's folder. Describes the phone, not the
-    // login, so logout() leaves it alone and a different agent inherits it.
+    // login, so a disconnect leaves it alone and a different agent inherits it.
     private const val CUSTOM_FOLDER = "custom_recording_folder"
 
     fun getCustomRecordingFolder(context: Context): String? =
