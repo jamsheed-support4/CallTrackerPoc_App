@@ -25,8 +25,12 @@ import androidx.compose.ui.unit.dp
 object Consent {
     private const val PREFS = "consent"
 
+    // Bump when the notice text changes materially: every agent then sees it once more.
+    // v2 (1.3.0): WhatsApp call tracking added. v1 used the plain "acknowledged_" prefix.
+    private const val VERSION = 2
+
     private fun key(context: Context): String =
-        "acknowledged_" + (ApiClient.getUserId(context) ?: "device")
+        "acknowledged_v${VERSION}_" + (ApiClient.getUserId(context) ?: "device")
 
     fun isAcknowledged(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(key(context), false)
@@ -42,6 +46,10 @@ private const val CONSENT_BODY =
     "This app is provided by Osaka Group for work use. It collects your call logs — phone number, " +
         "date, time, duration, and whether a call was incoming, outgoing, or missed — and, where " +
         "available on this phone, your call recordings, and sends them to the company’s systems. " +
+        "If WhatsApp call tracking is on, it also collects your WhatsApp call details — contact name " +
+        "(and number when it can be found), date, time, duration, and whether the call was incoming, " +
+        "outgoing, or missed — by reading WhatsApp’s call notifications. It does not read, store, or " +
+        "send your WhatsApp messages. " +
         "This information is used for work purposes such as quality, training, support, and " +
         "record-keeping, and is accessible only to authorised administrators. Please follow the law " +
         "and company policy when recording calls with others. By tapping ‘I understand’, you confirm " +

@@ -22,6 +22,7 @@ import java.io.File
 import okhttp3.RequestBody.Companion.asRequestBody
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import com.example.calltrackerpoc.whatsapp.WhatsAppStore
 
 object ApiClient {
 
@@ -189,6 +190,7 @@ object ApiClient {
                     // Which SIM is tracked isn't known without reading the call log,
                     // which needs a permission the agent may not have granted yet.
                     put("tracked_sim_id", JSONObject.NULL)
+                    put("recording_sources", RecordingSources.json(context))
                 }
                 val payload = JSONObject().apply {
                     put("connect_code", code)
@@ -251,6 +253,8 @@ object ApiClient {
                     when {
                         lastAgent != null && lastAgent != userId -> {
                             clearMarker(edit)
+                            // WhatsApp calls tracked for the previous agent must not upload as this one's.
+                            WhatsAppStore.clearAll(context)
                             Log.i(TAG, "Connect: agent changed, marker cleared -> baseline now")
                         }
                         lastAgent == userId && hasLastSyncedId(context) -> {
@@ -373,15 +377,70 @@ object ApiClient {
         }
     }
 
-    // Tells the backend this phone is alive. No body; the server records the time.
+    // Sends finished WhatsApp calls (channel "whatsapp"). The server builds
+    // client_call_id = "wa:" + client_key and dedupes on it, so a re-send is safe.
+    // Phone number only when one was found. need_recording(_keys) is ignored for now.
+    suspend fun syncWhatsAppCalls(
+        context: Context,
+        deviceId: String,
+        userId: String,
+        calls: List<WhatsAppStore.QueuedCall>,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val token = getToken(context) ?: return@withContext Result.failure(Exception("Not logged in"))
+
+            val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+            iso.timeZone = TimeZone.getTimeZone("UTC")
+
+            val callsArray = JSONArray()
+            for (c in calls) {
+                callsArray.put(JSONObject().apply {
+                    put("channel", "whatsapp")
+                    put("source", "notification")
+                    put("client_key", c.clientKey)
+                    put("contact_name", c.contact)
+                    c.phone?.let { put("phone_number", it) }
+                    put("direction", c.direction)
+                    put("started_at", iso.format(java.util.Date(c.startedAt)))
+                    put("duration_sec", c.durationSec)
+                })
+            }
+            val payload = JSONObject().apply {
+                put("device_id", deviceId)
+                put("user_id", userId)
+                put("calls", callsArray)
+            }
+            val request = Request.Builder()
+                .url("$BASE_URL/calls/batch")
+                .addHeader("Authorization", "Bearer $token")
+                .post(payload.toString().toRequestBody(JSON))
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (isUnauthorized(response.code)) {
+                    onUnauthorized(context, response.code)
+                    return@withContext Result.failure(UnauthorizedException())
+                }
+                if (!response.isSuccessful)
+                    return@withContext Result.failure(Exception("WhatsApp sync failed (${response.code})"))
+                Result.success(Unit)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // Tells the backend this phone is alive, with the current recording_sources
+    // (full object every time: the server replaces its stored copy).
     // Never throws — callers just log a failure and carry on.
     suspend fun heartbeat(context: Context): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             val token = getToken(context) ?: return@withContext Result.failure(Exception("Not logged in"))
+            val body = JSONObject().put("recording_sources", RecordingSources.json(context))
             val request = Request.Builder()
                 .url("$BASE_URL/sync/heartbeat")
                 .addHeader("Authorization", "Bearer $token")
-                .post(ByteArray(0).toRequestBody())
+                .post(body.toString().toRequestBody(JSON))
                 .build()
 
             client.newCall(request).execute().use { response ->
@@ -429,6 +488,10 @@ object ApiClient {
                     val list = (0 until arr.length()).mapNotNull { i ->
                         val o = arr.getJSONObject(i)
                         val cid = o.getString("client_call_id")
+                        // WhatsApp calls are listed too, but dialer files must never be
+                        // matched to them (the server doesn't exclude them).
+                        if (cid.startsWith("wa:") || o.optStringOrNull("channel") == "whatsapp")
+                            return@mapNotNull null
                         val startedAt = parseServerTime(o.optStringOrNull("started_at"))
                             ?: return@mapNotNull null
                         PendingRecording(

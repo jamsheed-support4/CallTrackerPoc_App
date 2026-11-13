@@ -52,6 +52,18 @@ import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.Row
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.collectAsState
+import com.example.calltrackerpoc.whatsapp.WhatsAppSync
+import com.example.calltrackerpoc.whatsapp.WhatsAppStore
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material3.Icon
+import androidx.compose.ui.graphics.Color
+import com.example.calltrackerpoc.whatsapp.WhatsAppTracking
 
 class MainActivity : ComponentActivity() {
 
@@ -86,6 +98,8 @@ class MainActivity : ComponentActivity() {
                     if (ApiClient.getToken(applicationContext) != null) {
                         ApiClient.heartbeat(applicationContext)
                     }
+                    // Notification access granted but the listener got dropped: rebind.
+                    WhatsAppTracking.ensureListenerBound(applicationContext)
                 }
                 // One-time consent notice, re-checked on each connect (stored per user).
                 var consented by remember(loggedIn) {
@@ -130,6 +144,14 @@ fun PocScreen(resumeTick: Int) {
     var rows by remember { mutableStateOf(emptyList<CallRow>()) }
     var manualRefresh by remember { mutableIntStateOf(0) }
     var setupStatus by remember { mutableStateOf<SetupStatus?>(null) }
+    // WhatsApp calls (last 7 days + anything still queued), shown mixed into the list.
+    var waRows by remember { mutableStateOf(emptyList<WhatsAppStore.HistoryEntry>()) }
+    var waRefresh by remember { mutableIntStateOf(0) }
+
+    // Independent of call-log permission: WhatsApp calls come from our own store.
+    LaunchedEffect(resumeTick, manualRefresh, waRefresh) {
+        waRows = withContext(Dispatchers.IO) { WhatsAppStore.recent(context) }
+    }
 
     // Re-check permissions + setup checklist whenever the app comes back to the
     // foreground (including returning from the Setup screen).
@@ -243,6 +265,16 @@ fun PocScreen(resumeTick: Int) {
                                 )
                             }
 
+                            // WhatsApp calls first: their queue doesn't depend on the
+                            // call-log baseline below, which can end this sync early.
+                            val waResult = WhatsAppSync.syncPending(context, deviceId!!, userId)
+                            if (waResult.exceptionOrNull() is ApiClient.UnauthorizedException) {
+                                syncMsg = null  // token cleared; the screen switches to Connect
+                                return@launch
+                            }
+                            val waSent = waResult.getOrDefault(0)
+                            val waNote = if (waSent > 0) " · $waSent WhatsApp calls" else ""
+
                             // No marker yet: resume from the server's time, or start from now.
                             // Must finish before any sync; nothing syncs until it succeeds.
                             when (CallSync.ensureBaseline(context)) {
@@ -281,8 +313,8 @@ fun PocScreen(resumeTick: Int) {
 
                             result.fold(
                                 onSuccess = { total ->
-                                    syncMsg = if (total == 0 && uploaded == 0) "Up to date — no new calls ✓"
-                                    else "Synced $total calls, uploaded $uploaded recordings ✓"
+                                    syncMsg = if (total == 0 && uploaded == 0 && waSent == 0) "Up to date — no new calls ✓"
+                                    else "Synced $total calls, uploaded $uploaded recordings$waNote ✓"
                                 },
                                 onFailure = {
                                     if (it is ApiClient.UnauthorizedException) {
@@ -299,6 +331,7 @@ fun PocScreen(resumeTick: Int) {
                             )
                         } finally {
                             isSyncing = false
+                            waRefresh++  // WhatsApp rows: "waiting to upload" -> "uploaded"
                         }
                     }
                 }) { Text(if (isSyncing) "Syncing…" else "Sync") }
@@ -310,8 +343,18 @@ fun PocScreen(resumeTick: Int) {
 
             Spacer(Modifier.height(4.dp))
 
+            // Phone calls exactly as before, with WhatsApp calls slotted in by time.
+            val listItems = remember(rows, waRows) {
+                (rows.map { CallListItem.Phone(it) } + waRows.map { CallListItem.WhatsApp(it) })
+                    .sortedByDescending { it.startedAt }
+            }
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(rows, key = { it.call.id }) { row -> CallCard(row) }
+                items(listItems, key = { it.key }) { item ->
+                    when (item) {
+                        is CallListItem.Phone -> CallCard(item.row)
+                        is CallListItem.WhatsApp -> WhatsAppCallCard(item.entry)
+                    }
+                }
             }
         }
     }
@@ -347,6 +390,69 @@ fun CallCard(row: CallRow) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+}
+
+/** One row of the calls list: a CallLog call or a WhatsApp call. */
+sealed interface CallListItem {
+    val startedAt: Long
+    val key: String
+
+    data class Phone(val row: CallRow) : CallListItem {
+        override val startedAt get() = row.call.startedAt
+        override val key get() = "phone:${row.call.id}"
+    }
+
+    data class WhatsApp(val entry: WhatsAppStore.HistoryEntry) : CallListItem {
+        override val startedAt get() = entry.call.startedAt
+        override val key get() = "wa:${entry.call.clientKey}"
+    }
+}
+
+private val WhatsAppGreen = Color(0xFF25D366)
+
+/** Same layout as [CallCard], with a WhatsApp badge instead of the recording / SIM lines. */
+@Composable
+fun WhatsAppCallCard(entry: WhatsAppStore.HistoryEntry) {
+    val c = entry.call
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(c.contact, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f, fill = false))
+                Spacer(Modifier.width(6.dp))
+                WhatsAppBadge()
+            }
+            if (c.phone != null && c.phone != c.contact) {
+                Text(c.phone, style = MaterialTheme.typography.bodySmall)
+            }
+            Text(
+                "${c.direction.replaceFirstChar { it.uppercase() }} · ${formatTime(c.startedAt)} · ${formatDuration(c.durationSec)}",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                if (entry.uploaded) "WhatsApp call · synced" else "WhatsApp call · waiting to sync",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** Small green call badge marking a WhatsApp call (a generic icon, not WhatsApp's logo). */
+@Composable
+private fun WhatsAppBadge() {
+    Box(
+        modifier = Modifier
+            .size(18.dp)
+            .background(WhatsAppGreen, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Filled.Call,
+            contentDescription = "WhatsApp call",
+            tint = Color.White,
+            modifier = Modifier.size(11.dp),
+        )
     }
 }
 

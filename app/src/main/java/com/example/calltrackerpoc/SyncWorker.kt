@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.example.calltrackerpoc.whatsapp.WhatsAppSync
+import com.example.calltrackerpoc.whatsapp.WhatsAppTracking
 
 class SyncWorker(
     context: Context,
@@ -23,6 +25,17 @@ class SyncWorker(
         ApiClient.heartbeat(ctx).onFailure { e ->
             if (e is ApiClient.UnauthorizedException) return onError(ctx, "heartbeat", e)
             Log.w("SyncWorker", "Heartbeat failed: ${e.message}")
+        }
+
+        // WhatsApp calls have their own queue, independent of the call-log watermark,
+        // so they go out before the baseline step (which can end this run early).
+        // A transient failure is only logged: the queue is kept and retried next run.
+        WhatsAppTracking.ensureListenerBound(ctx)
+        ApiClient.getDeviceId(ctx)?.let { devId ->
+            WhatsAppSync.syncPending(ctx, devId, userId).onFailure { e ->
+                if (e is ApiClient.UnauthorizedException) return onError(ctx, "whatsapp", e)
+                Log.w(TAG, "WhatsApp sync failed: ${e.message}")
+            }
         }
 
         return try {

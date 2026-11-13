@@ -43,6 +43,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import android.content.Intent
+import android.os.Build
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.material3.Switch
+import com.example.calltrackerpoc.whatsapp.WhatsAppDebugActivity
+import com.example.calltrackerpoc.whatsapp.WhatsAppTracking
 
 /** The 4 per-phone readiness checks. Reuses the same checks the app already uses elsewhere. */
 data class SetupStatus(
@@ -54,6 +61,11 @@ data class SetupStatus(
     val customFolderPath: String? = null,
     /** The one folder the screen shows in automatic mode. Display only. */
     val activeFolder: File? = null,
+    /** "Track WhatsApp calls" switch. */
+    val whatsappTracking: Boolean = false,
+    val notificationAccess: Boolean = false,
+    /** Optional: only adds phone numbers to WhatsApp calls. Not part of [allGood]. */
+    val contacts: Boolean = false,
 ) {
     val folderFound: Boolean get() = folders.isNotEmpty()
 
@@ -61,7 +73,8 @@ data class SetupStatus(
     val customFolderMissing: Boolean
         get() = customFolderPath != null && folders.none { it.path == customFolderPath }
 
-    val allGood: Boolean get() = callLog && files && batteryExempt && folderFound
+    val allGood: Boolean
+        get() = callLog && files && batteryExempt && folderFound && (!whatsappTracking || notificationAccess)
 }
 
 /** Folder scan needs file access and touches the disk, so it runs on IO. */
@@ -77,6 +90,9 @@ suspend fun checkSetupStatus(context: Context): SetupStatus {
         folders = scan.first,
         customFolderPath = ApiClient.getCustomRecordingFolder(context),
         activeFolder = scan.second,
+        whatsappTracking = WhatsAppTracking.isEnabled(context),
+        notificationAccess = WhatsAppTracking.hasNotificationAccess(context),
+        contacts = WhatsAppTracking.hasContactsPermission(context),
     )
 }
 
@@ -115,6 +131,13 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
         ActivityResultContracts.RequestPermission()
     ) { recheck++ }
 
+    val contactsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { recheck++ }
+
+    // Hidden debug log: tap the version text 7 times.
+    var versionTaps by remember { mutableIntStateOf(0) }
+
     // Result of the last manual folder pick: confirmation, warning, or why it was refused.
     var folderMessage by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
@@ -143,6 +166,8 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
     }
 
     LaunchedEffect(resumeTick, recheck) {
+        // Access may have just been granted, or the system dropped the listener.
+        WhatsAppTracking.ensureListenerBound(context)
         status = checkSetupStatus(context)
     }
 
@@ -236,6 +261,17 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
                     }
                 }
 
+                WhatsAppCallsCard(
+                    s,
+                    onToggle = { on ->
+                        WhatsAppTracking.setEnabled(context, on)
+                        recheck++
+                    },
+                    onAllowAccess = { WhatsAppTracking.openNotificationAccessSettings(context) },
+                    onOpenAppInfo = { WhatsAppTracking.openAppInfo(context) },
+                    onAllowContacts = { contactsLauncher.launch(Manifest.permission.READ_CONTACTS) },
+                )
+
                 Text(
                     if (s.allGood) "✓ Setup complete" else "⚠️ Setup incomplete",
                     style = MaterialTheme.typography.titleMedium,
@@ -248,11 +284,107 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
                 OutlinedButton(onClick = { recheck++ }) { Text("Re-check") }
                 Button(onClick = onDone) { Text("Back to calls") }
             }
+
+            Text(
+                "Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                ) {
+                    versionTaps++
+                    if (versionTaps >= 7) {
+                        versionTaps = 0
+                        context.startActivity(Intent(context, WhatsAppDebugActivity::class.java))
+                    }
+                },
+            )
+
+            // Debug builds only: which backend this build talks to, so testers can
+            // tell staging from production at a glance.
+            if (BuildConfig.DEBUG) {
+                Text(
+                    "Server: " + (android.net.Uri.parse(BuildConfig.BASE_URL).host ?: BuildConfig.BASE_URL),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
 
 private val OkGreen = Color(0xFF2E7D32)
+
+/** "Track WhatsApp calls" switch, notification access, and the optional contacts permission. */
+@Composable
+private fun WhatsAppCallsCard(
+    s: SetupStatus,
+    onToggle: (Boolean) -> Unit,
+    onAllowAccess: () -> Unit,
+    onOpenAppInfo: () -> Unit,
+    onAllowContacts: () -> Unit,
+) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("WhatsApp calls", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Track WhatsApp calls", modifier = Modifier.weight(1f))
+                Switch(checked = s.whatsappTracking, onCheckedChange = onToggle)
+            }
+            Text(
+                "Dialync reads WhatsApp's call notifications to log your WhatsApp calls " +
+                    "(name, time, duration, incoming / outgoing / missed). " +
+                    "It never reads or stores your messages.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (s.whatsappTracking) {
+                StatusLine(ok = s.notificationAccess, label = "Notification access")
+                if (!s.notificationAccess) {
+                    Text(
+                        "Needed to see WhatsApp calls. In the list that opens, turn on Dialync.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Button(onClick = onAllowAccess) { Text("Allow notification access") }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        Text(
+                            "If Dialync is greyed out or says \"Restricted setting\": open App info, tap ⋮ " +
+                                "(top right) → Allow restricted settings, then try again.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        OutlinedButton(onClick = onOpenAppInfo) { Text("Open app info") }
+                    }
+                }
+                StatusLine(ok = s.contacts, label = "Contacts access (optional)", optional = true)
+                if (!s.contacts) {
+                    Text(
+                        "Adds the phone number to WhatsApp calls with saved contacts. Without it, only the name is sent.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedButton(onClick = onAllowContacts) { Text("Allow contacts access") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusLine(ok: Boolean, label: String, optional: Boolean = false) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            if (ok) "✓" else if (optional) "–" else "✗",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = when {
+                ok -> OkGreen
+                optional -> MaterialTheme.colorScheme.onSurfaceVariant
+                else -> MaterialTheme.colorScheme.error
+            },
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(label, fontWeight = FontWeight.SemiBold)
+    }
+}
 
 @Composable
 private fun SetupRow(

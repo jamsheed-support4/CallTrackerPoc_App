@@ -12,6 +12,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Optional: phone number for WhatsApp calls with a saved contact. -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
     <application
         android:requestLegacyExternalStorage="true"
         android:allowBackup="false"
@@ -39,6 +41,22 @@
             android:exported="false"
             android:label="Setup"
             android:theme="@style/Theme.Dialync" />
+        <activity
+            android:name=".whatsapp.WhatsAppDebugActivity"
+            android:exported="false"
+            android:label="WhatsApp call log"
+            android:theme="@style/Theme.Dialync" />
+
+        <!-- Reads WhatsApp call notifications only (see WhatsAppCallRules). -->
+        <service
+            android:name=".whatsapp.WhatsAppCallListener"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
     </application>
 
 </manifest>
