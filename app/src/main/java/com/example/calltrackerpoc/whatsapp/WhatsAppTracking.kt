@@ -110,6 +110,7 @@ object WhatsAppTracking {
                 startedAt = c.startedAt,
                 durationSec = c.durationSec,
                 phone = phoneFor(app, c.contact),
+                connectedAt = c.connectedAt,
             )
         }
         WhatsAppStore.enqueue(app, queued)
@@ -124,7 +125,7 @@ object WhatsAppTracking {
             PackageManager.PERMISSION_GRANTED
 
     /** The title is the number itself (unsaved contact), or one saved contact with that exact name has one number. */
-    private fun phoneFor(context: Context, contact: String): String? {
+    fun phoneFor(context: Context, contact: String): String? {
         if (WhatsAppCallRules.looksLikePhoneNumber(contact)) return contact.trim()
         return try {
             lookupPhoneNumber(context, contact)

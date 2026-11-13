@@ -22,6 +22,7 @@ import java.io.File
 import okhttp3.RequestBody.Companion.asRequestBody
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import com.example.calltrackerpoc.whatsapp.WhatsAppRecordings
 import com.example.calltrackerpoc.whatsapp.WhatsAppStore
 
 object ApiClient {
@@ -255,6 +256,8 @@ object ApiClient {
                             clearMarker(edit)
                             // WhatsApp calls tracked for the previous agent must not upload as this one's.
                             WhatsAppStore.clearAll(context)
+                            // Cube recordings made before this agent connected are never used.
+                            WhatsAppRecordings.onAgentChanged(context)
                             Log.i(TAG, "Connect: agent changed, marker cleared -> baseline now")
                         }
                         lastAgent == userId && hasLastSyncedId(context) -> {
@@ -379,13 +382,14 @@ object ApiClient {
 
     // Sends finished WhatsApp calls (channel "whatsapp"). The server builds
     // client_call_id = "wa:" + client_key and dedupes on it, so a re-send is safe.
-    // Phone number only when one was found. need_recording(_keys) is ignored for now.
+    // Phone number only when one was found. Returns need_recording_keys (client_keys
+    // whose recording the server still wants), or null when the response has none.
     suspend fun syncWhatsAppCalls(
         context: Context,
         deviceId: String,
         userId: String,
         calls: List<WhatsAppStore.QueuedCall>,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+    ): Result<Set<String>?> = withContext(Dispatchers.IO) {
         try {
             val token = getToken(context) ?: return@withContext Result.failure(Exception("Not logged in"))
 
@@ -396,7 +400,7 @@ object ApiClient {
             for (c in calls) {
                 callsArray.put(JSONObject().apply {
                     put("channel", "whatsapp")
-                    put("source", "notification")
+                    put("source", c.source)
                     put("client_key", c.clientKey)
                     put("contact_name", c.contact)
                     c.phone?.let { put("phone_number", it) }
@@ -421,9 +425,16 @@ object ApiClient {
                     onUnauthorized(context, response.code)
                     return@withContext Result.failure(UnauthorizedException())
                 }
+                val text = response.body?.string().orEmpty()
                 if (!response.isSuccessful)
                     return@withContext Result.failure(Exception("WhatsApp sync failed (${response.code})"))
-                Result.success(Unit)
+                val keys = try {
+                    JSONObject(text).optJSONArray("need_recording_keys")
+                        ?.let { arr -> (0 until arr.length()).map { arr.getString(it) }.toSet() }
+                } catch (e: Exception) {
+                    null
+                }
+                Result.success(keys)
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -544,11 +555,33 @@ object ApiClient {
         else -> "audio/mp4"
     }
 
+    /** The server refused an upload (4xx other than 401/403): retrying won't help. */
+    class UploadRejectedException(val code: Int) : Exception("Upload rejected ($code)")
+
     // Uploads one recording file for a given call.
     suspend fun uploadRecording(
         context: Context,
         deviceId: String,
         clientCallId: String,
+        file: File,
+    ): Result<Unit> = upload(context, deviceId, "client_call_id", clientCallId, file)
+        .recoverCatching { e -> throw if (e is UploadRejectedException) Exception("Upload failed (${e.code})") else e }
+
+    // Uploads a Cube recording for a WhatsApp call, by the call's client_key. The
+    // server attaches it even when the call was synced earlier. A 4xx (except
+    // 401/403) fails with UploadRejectedException.
+    suspend fun uploadWhatsAppRecording(
+        context: Context,
+        deviceId: String,
+        clientKey: String,
+        file: File,
+    ): Result<Unit> = upload(context, deviceId, "client_key", clientKey, file)
+
+    private suspend fun upload(
+        context: Context,
+        deviceId: String,
+        idField: String,
+        id: String,
         file: File,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
@@ -558,7 +591,7 @@ object ApiClient {
             val body = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
                 .addFormDataPart("device_id", deviceId)
-                .addFormDataPart("client_call_id", clientCallId)
+                .addFormDataPart(idField, id)
                 .addFormDataPart(
                     "file",
                     file.name,
@@ -577,6 +610,8 @@ object ApiClient {
                     onUnauthorized(context, response.code)
                     return@withContext Result.failure(UnauthorizedException())
                 }
+                if (response.code in 400..499)
+                    return@withContext Result.failure(UploadRejectedException(response.code))
                 if (!response.isSuccessful)
                     return@withContext Result.failure(Exception("Upload failed (${response.code})"))
                 Result.success(Unit)

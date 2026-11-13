@@ -39,6 +39,8 @@ data class CompletedCall(
     val direction: String,
     val startedAt: Long,
     val durationSec: Long,
+    /** When the call connected (answered calls only), used to match Cube recordings. */
+    val connectedAt: Long? = null,
 ) {
     val clientKey: String get() = WhatsAppCallTracker.clientKey(pkg, contact, startedAt)
 }
@@ -220,7 +222,7 @@ class WhatsAppCallTracker(private val store: TrackerStore) {
         return when {
             call.connectedAt != null -> {
                 out += CompletedCall(call.pkg, call.contact, call.direction, call.startedAt,
-                    ((now - call.connectedAt) / 1000).coerceAtLeast(0))
+                    ((now - call.connectedAt) / 1000).coerceAtLeast(0), connectedAt = call.connectedAt)
                 s.without(call)
             }
             call.direction == "incoming" -> s.replace(call, call.copy(keys = emptySet(), ringEndedAt = now))

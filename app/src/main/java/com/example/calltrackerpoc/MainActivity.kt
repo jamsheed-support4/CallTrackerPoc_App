@@ -429,8 +429,13 @@ fun WhatsAppCallCard(entry: WhatsAppStore.HistoryEntry) {
                 "${c.direction.replaceFirstChar { it.uppercase() }} · ${formatTime(c.startedAt)} · ${formatDuration(c.durationSec)}",
                 style = MaterialTheme.typography.bodyMedium,
             )
+            val recording = when (entry.recording) {
+                WhatsAppStore.RECORDING_UPLOADED -> " · recording uploaded"
+                WhatsAppStore.RECORDING_PENDING -> " · recording pending"
+                else -> ""
+            }
             Text(
-                if (entry.uploaded) "WhatsApp call · synced" else "WhatsApp call · waiting to sync",
+                (if (entry.uploaded) "WhatsApp call · synced" else "WhatsApp call · waiting to sync") + recording,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

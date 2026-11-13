@@ -60,8 +60,29 @@ object RecordingFinder {
             .filter { it.isFile && it.extension.lowercase() in audioExtensions }
             .toList()
 
-    /** How many recordings a folder holds, at the same depth the scan uses. */
-    fun countRecordingsIn(dir: File): Int = scan(dir).size
+    /** [file]'s path relative to primary storage, with '/' separators. */
+    private fun relativePath(file: File): String = relativePath(file, root.absolutePath)
+
+    fun relativePath(file: File, rootPath: String): String =
+        file.absolutePath.replace('\\', '/').removePrefix(rootPath.replace('\\', '/').trimEnd('/') + "/").trim('/')
+
+    /** Cube ACR's folder itself or any folder inside it (Cube saves into subfolders like All). */
+    fun isCubeFolder(folder: File?): Boolean =
+        folder != null && PhoneRecordingFilter.isCubePath(relativePath(folder))
+
+    /**
+     * Only files that may belong to a phone call (see [PhoneRecordingFilter]):
+     * Cube's WhatsApp files never, Cube's phone_ files only when [cubeIsPhoneFolder].
+     */
+    fun phoneCallFiles(files: List<File>, rootPath: String, cubeIsPhoneFolder: Boolean): List<File> =
+        files.filter { PhoneRecordingFilter.isPhoneCallFile(relativePath(it, rootPath), cubeIsPhoneFolder) }
+
+    /**
+     * Phone-call recordings a folder holds, at the same depth the scan uses.
+     * Used when the agent picks a phone-call folder: picking Cube's counts its phone_ files.
+     */
+    fun countRecordingsIn(dir: File): Int =
+        phoneCallFiles(scan(dir), root.absolutePath, cubeIsPhoneFolder = true).size
 
     /** The folder the agent picked by hand on the Setup screen, if it still exists. */
     fun customFolder(context: Context): File? =
@@ -78,23 +99,37 @@ object RecordingFinder {
 
     /**
      * The folder worth showing as "the" recording folder on the Setup screen:
-     * the one holding the most recently modified audio file, or, when none of
-     * them holds any audio yet, the first existing folder in priority order.
+     * the one holding the most recently modified phone-call recording, or, when
+     * none of them holds any yet, the first existing folder in priority order.
+     * Cube's WhatsApp recordings are never looked at, so they can't make Cube's
+     * folder the phone-call folder.
      *
-     * Display only — scanning still searches every folder in [foldersFound].
      * Touches the disk, so call it off the main thread.
      */
-    fun activeFolder(context: Context): File? {
-        val folders = foldersFound(context)
-        val newest = folders
-            .mapNotNull { folder -> scan(folder).maxOfOrNull { it.lastModified() }?.let { folder to it } }
+    fun activeFolder(context: Context): File? = activeAmong(foldersFound(context).map { it to scan(it) })
+
+    private fun activeAmong(scanned: List<Pair<File, List<File>>>): File? {
+        val rootPath = root.absolutePath
+        val newest = scanned
+            .mapNotNull { (folder, files) ->
+                phoneCallFiles(files, rootPath, cubeIsPhoneFolder = true)
+                    .maxOfOrNull { it.lastModified() }?.let { folder to it }
+            }
             .maxByOrNull { (_, modified) -> modified }
-        return newest?.first ?: folders.firstOrNull()
+        return newest?.first ?: scanned.firstOrNull()?.first
     }
 
-    /** All audio files inside the recording folders. */
-    fun listRecordings(context: Context): List<File> =
-        foldersFound(context).flatMap { scan(it) }.distinct()
+    /**
+     * Audio files that may be a phone call's recording, from all recording folders.
+     * Cube's phone_ files are included only when Cube's folder is the phone-call
+     * folder (picked by hand, or else the active one); Cube's WhatsApp files never.
+     */
+    fun listRecordings(context: Context): List<File> {
+        val scanned = foldersFound(context).map { it to scan(it) }
+        val phoneFolder = customFolder(context) ?: activeAmong(scanned)
+        val all = scanned.flatMap { it.second }.distinct()
+        return phoneCallFiles(all, root.absolutePath, cubeIsPhoneFolder = isCubeFolder(phoneFolder))
+    }
 
     /**
      * Picks the recording for [call]:

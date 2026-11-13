@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -49,6 +50,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.material3.Switch
 import com.example.calltrackerpoc.whatsapp.WhatsAppDebugActivity
+import com.example.calltrackerpoc.whatsapp.WhatsAppRecordings
 import com.example.calltrackerpoc.whatsapp.WhatsAppTracking
 
 /** The 4 per-phone readiness checks. Reuses the same checks the app already uses elsewhere. */
@@ -66,6 +68,16 @@ data class SetupStatus(
     val notificationAccess: Boolean = false,
     /** Optional: only adds phone numbers to WhatsApp calls. Not part of [allGood]. */
     val contacts: Boolean = false,
+    /** "Record WhatsApp calls (Cube ACR)" switch. Optional, not part of [allGood]. */
+    val waRecording: Boolean = false,
+    /** Cube's folder used for WhatsApp recordings (picked, else automatic), if any. */
+    val cubeFolder: File? = null,
+    /** The hand-picked Cube folder as stored - set even when it no longer exists. */
+    val cubeFolderCustomPath: String? = null,
+    /** Cube WhatsApp recordings (whatsapp_ files) in [cubeFolder]. */
+    val cubeWhatsAppFiles: Int = 0,
+    /** 2+ WhatsApp recordings in 24 h had no notification call. */
+    val notificationsSuspect: Boolean = false,
 ) {
     val folderFound: Boolean get() = folders.isNotEmpty()
 
@@ -83,6 +95,11 @@ suspend fun checkSetupStatus(context: Context): SetupStatus {
     val scan = if (files) withContext(Dispatchers.IO) {
         RecordingFinder.foldersFound(context) to RecordingFinder.activeFolder(context)
     } else emptyList<File>() to null
+    val cubeFolder = if (files) withContext(Dispatchers.IO) { WhatsAppRecordings.folder(context) } else null
+    val cubeCount = if (cubeFolder != null) withContext(Dispatchers.IO) {
+        WhatsAppRecordings.whatsappFiles(cubeFolder).size
+    } else 0
+    val suspect = withContext(Dispatchers.IO) { WhatsAppRecordings.notificationsSuspect(context) }
     return SetupStatus(
         callLog = hasCallLogPermission(context),
         files = files,
@@ -93,6 +110,11 @@ suspend fun checkSetupStatus(context: Context): SetupStatus {
         whatsappTracking = WhatsAppTracking.isEnabled(context),
         notificationAccess = WhatsAppTracking.hasNotificationAccess(context),
         contacts = WhatsAppTracking.hasContactsPermission(context),
+        waRecording = WhatsAppRecordings.isEnabled(context),
+        cubeFolder = cubeFolder,
+        cubeFolderCustomPath = WhatsAppRecordings.customFolderPath(context),
+        cubeWhatsAppFiles = cubeCount,
+        notificationsSuspect = suspect,
     )
 }
 
@@ -158,6 +180,27 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
                     else
                         "\u26a0\ufe0f Saved, but no recordings found in this folder yet. " +
                             "Check it is where your phone saves call recordings."
+                }
+                is RecordingFolderPicker.Outcome.Rejected -> "\u26a0\ufe0f ${outcome.message}"
+            }
+            recheck++
+        }
+    }
+
+    // Separate picker for Cube's WhatsApp recordings; the phone-call folder above is untouched.
+    var cubeFolderMessage by remember { mutableStateOf<String?>(null) }
+    val cubeFolderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) { RecordingFolderPicker.resolve(uri) }
+            cubeFolderMessage = when (outcome) {
+                is RecordingFolderPicker.Outcome.Ok -> {
+                    WhatsAppRecordings.setCustomFolder(context, outcome.folder.path)
+                    val n = withContext(Dispatchers.IO) { WhatsAppRecordings.whatsappFiles(outcome.folder).size }
+                    if (n > 0) "Found $n WhatsApp recordings in this folder."
+                    else "\u26a0\ufe0f Saved, but no Cube WhatsApp recordings (whatsapp_…) found in this folder yet."
                 }
                 is RecordingFolderPicker.Outcome.Rejected -> "\u26a0\ufe0f ${outcome.message}"
             }
@@ -270,6 +313,22 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
                     onAllowAccess = { WhatsAppTracking.openNotificationAccessSettings(context) },
                     onOpenAppInfo = { WhatsAppTracking.openAppInfo(context) },
                     onAllowContacts = { contactsLauncher.launch(Manifest.permission.READ_CONTACTS) },
+                    onRecordingToggle = { on ->
+                        WhatsAppRecordings.setEnabled(context, on)
+                        recheck++
+                        // Tell the server right away (whatsapp_recording); best effort.
+                        scope.launch { ApiClient.heartbeat(context) }
+                    },
+                    cubeFolderMessage = cubeFolderMessage,
+                    onChangeCubeFolder = {
+                        cubeFolderMessage = null
+                        cubeFolderPicker.launch(null)
+                    },
+                    onAutomaticCubeFolder = {
+                        WhatsAppRecordings.setCustomFolder(context, null)
+                        cubeFolderMessage = "Back to automatic detection."
+                        recheck++
+                    },
                 )
 
                 Text(
@@ -324,6 +383,10 @@ private fun WhatsAppCallsCard(
     onAllowAccess: () -> Unit,
     onOpenAppInfo: () -> Unit,
     onAllowContacts: () -> Unit,
+    onRecordingToggle: (Boolean) -> Unit,
+    cubeFolderMessage: String?,
+    onChangeCubeFolder: () -> Unit,
+    onAutomaticCubeFolder: () -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -364,6 +427,77 @@ private fun WhatsAppCallsCard(
                     OutlinedButton(onClick = onAllowContacts) { Text("Allow contacts access") }
                 }
             }
+            if (s.notificationsSuspect) {
+                Text(
+                    "\u26a0\ufe0f WhatsApp call notifications may be turned off — open WhatsApp → Settings → " +
+                        "Notifications and turn on call notifications.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Record WhatsApp calls (Cube ACR)", modifier = Modifier.weight(1f))
+                Switch(checked = s.waRecording, onCheckedChange = onRecordingToggle)
+            }
+            Text(
+                "Needs the Cube ACR app with WhatsApp call recording turned on. " +
+                    "Recordings are usually only your own voice.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (s.waRecording) {
+                CubeFolderSection(s, cubeFolderMessage, onChangeCubeFolder, onAutomaticCubeFolder)
+            }
+        }
+    }
+}
+
+/** Where Cube's WhatsApp recordings are read from, how many there are, and how to change it. */
+@Composable
+private fun CubeFolderSection(
+    s: SetupStatus,
+    message: String?,
+    onChange: () -> Unit,
+    onAutomatic: () -> Unit,
+) {
+    if (!s.files) {
+        Text("Needs file access first.", style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    val rootPath = Environment.getExternalStorageDirectory().path + "/"
+    val custom = s.cubeFolderCustomPath
+    val customInUse = custom != null && s.cubeFolder?.path == custom
+    Text(
+        when {
+            s.cubeFolder == null -> "Cube ACR folder: not found"
+            customInUse -> "Cube ACR folder: ${s.cubeFolder.path.removePrefix(rootPath)} (Selected)"
+            else -> "Cube ACR folder: ${s.cubeFolder.path.removePrefix(rootPath)} (Automatic)"
+        },
+        style = MaterialTheme.typography.bodySmall,
+    )
+    if (custom != null && !customInUse) {
+        Text(
+            "\u26a0\ufe0f The folder you chose isn't there any more: " + custom.removePrefix(rootPath),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
+    if (s.cubeFolder != null) {
+        Text("${s.cubeWhatsAppFiles} WhatsApp recordings found", style = MaterialTheme.typography.bodySmall)
+    }
+    if (s.cubeFolder == null || s.cubeWhatsAppFiles == 0) {
+        Text(
+            "No Cube WhatsApp recordings found — check Cube ACR settings or choose the folder.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
+    message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = onChange) { Text("Change folder") }
+        if (custom != null) {
+            OutlinedButton(onClick = onAutomatic) { Text("Use automatic") }
         }
     }
 }

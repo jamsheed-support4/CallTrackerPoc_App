@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.TimeUnit
 
 /**
  * Sends the WhatsApp call queue to /calls/batch. Separate from the CallLog
@@ -27,21 +28,35 @@ object WhatsAppSync {
     private const val PAGE = 100
     private val mutex = Mutex()
 
-    /** Number of calls sent, or the first error (UnauthorizedException on 401/403). */
+    /**
+     * Number of calls sent, or the first error (UnauthorizedException on 401/403).
+     * Also handles Cube recordings: new files are matched (or become Cube-only
+     * calls) before the queue is sent, and matched files upload after it, once
+     * their call is on the server. A recording problem never fails the call sync,
+     * except a 401/403.
+     */
     suspend fun syncPending(context: Context, deviceId: String, userId: String): Result<Int> = mutex.withLock {
         try {
             withContext(Dispatchers.IO) { WhatsAppTracking.flushExpired(context) }
+            val waiting = withContext(Dispatchers.IO) { matchRecordings(context) }
             val pending = withContext(Dispatchers.IO) { WhatsAppStore.queue(context) }
             var sent = 0
             for (page in pending.chunked(PAGE)) {
-                ApiClient.syncWhatsAppCalls(context, deviceId, userId, page)
+                val needKeys = ApiClient.syncWhatsAppCalls(context, deviceId, userId, page)
                     .getOrElse { return@withLock Result.failure(it) }
                 withContext(Dispatchers.IO) {
+                    WhatsAppRecordings.recordNeed(context, page.map { it.clientKey }, needKeys)
                     WhatsAppStore.removeFromQueue(context, page.map { it.clientKey }.toSet())
                 }
                 sent += page.size
             }
             if (sent > 0) Log.i(TAG, "Sent $sent WhatsApp call(s)")
+
+            WhatsAppRecordings.uploadPending(context, deviceId).onFailure { e ->
+                if (e is ApiClient.UnauthorizedException) return@withLock Result.failure(e)
+            }
+            // A Cube file is waiting for its notification call (or for the 5-minute fallback).
+            if (waiting) WhatsAppSyncWorker.enqueue(context, delaySeconds = 60)
             Result.success(sent)
         } catch (e: CancellationException) {
             throw e
@@ -49,6 +64,14 @@ object WhatsAppSync {
             Result.failure(e)
         }
     }
+
+    private fun matchRecordings(context: Context): Boolean =
+        try {
+            WhatsAppRecordings.process(context)
+        } catch (e: Exception) {
+            Log.w(TAG, "Cube recording matching failed: $e")
+            false
+        }
 }
 
 /** Sends queued WhatsApp calls soon after a call ends, instead of waiting for the 15-minute sync. */
@@ -75,9 +98,10 @@ class WhatsAppSyncWorker(context: Context, params: WorkerParameters) : Coroutine
     companion object {
         private const val WORK_NAME = "whatsapp_sync"
 
-        fun enqueue(context: Context) {
+        fun enqueue(context: Context, delaySeconds: Long = 0) {
             val request = OneTimeWorkRequestBuilder<WhatsAppSyncWorker>()
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setInitialDelay(delaySeconds, TimeUnit.SECONDS)
                 .build()
             WorkManager.getInstance(context)
                 .enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, request)

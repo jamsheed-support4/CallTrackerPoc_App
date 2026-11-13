@@ -10,7 +10,9 @@ import java.io.File
 /**
  * Small file store for WhatsApp tracking (no database in this app):
  *  - state.json: calls in progress + recent missed marks (survives a process restart);
- *  - queue.json: finished calls waiting to be sent to /calls/batch.
+ *  - queue.json: finished calls waiting to be sent to /calls/batch;
+ *  - history.json: recent calls for the on-screen list;
+ *  - cube.json: Cube ACR recordings already handled, and what the server wants.
  * Files are written atomically. Only call metadata is stored, never message content.
  */
 object WhatsAppStore {
@@ -22,6 +24,9 @@ object WhatsAppStore {
     /** Recent WhatsApp calls kept for the calls list after upload. */
     private const val HISTORY = "history.json"
     private const val HISTORY_MS = 7L * 24 * 60 * 60 * 1000
+    private const val CUBE = "cube.json"
+    /** Handled-file records are kept a little longer than files are looked at (7 days). */
+    private const val CUBE_RECORD_MS = 8L * 24 * 60 * 60 * 1000
     private val lock = Any()
 
     /** A finished WhatsApp call waiting to upload. */
@@ -33,7 +38,14 @@ object WhatsAppStore {
         val startedAt: Long,
         val durationSec: Long,
         val phone: String?,
+        /** When the call connected; null for unanswered calls and calls queued by older versions. */
+        val connectedAt: Long? = null,
+        /** "notification" (listener) or "cube" (Cube-only call made from a recording). */
+        val source: String = SOURCE_NOTIFICATION,
     )
+
+    const val SOURCE_NOTIFICATION = "notification"
+    const val SOURCE_CUBE = "cube"
 
     fun trackerStore(context: Context): TrackerStore {
         val app = context.applicationContext
@@ -56,8 +68,11 @@ object WhatsAppStore {
         writeCalls(context, HISTORY, history + calls.filter { it.clientKey !in inHistory })
     }
 
-    /** A WhatsApp call for the on-screen list; [uploaded] = no longer waiting in the queue. */
-    data class HistoryEntry(val call: QueuedCall, val uploaded: Boolean)
+    /**
+     * A WhatsApp call for the on-screen list; [uploaded] = no longer waiting in the queue.
+     * [recording]: [RECORDING_PENDING], [RECORDING_UPLOADED], or null (no recording attached).
+     */
+    data class HistoryEntry(val call: QueuedCall, val uploaded: Boolean, val recording: String? = null)
 
     /** WhatsApp calls from the last 7 days (display only), plus anything still queued. */
     fun recent(context: Context, now: Long = System.currentTimeMillis()): List<HistoryEntry> = synchronized(lock) {
@@ -65,8 +80,11 @@ object WhatsAppStore {
         val queued = queue.map { it.clientKey }.toSet()
         val history = readCalls(context, HISTORY).filter { it.startedAt >= now - HISTORY_MS }
         val inHistory = history.map { it.clientKey }.toSet()
+        val recordings = readCube(context).files.values
+            .filter { it.state == RECORDING_PENDING || it.state == RECORDING_UPLOADED }
+            .associate { it.clientKey to it.state }
         (history + queue.filter { it.clientKey !in inHistory })
-            .map { HistoryEntry(it, uploaded = it.clientKey !in queued) }
+            .map { HistoryEntry(it, uploaded = it.clientKey !in queued, recording = recordings[it.clientKey]) }
     }
 
     fun queue(context: Context): List<QueuedCall> = synchronized(lock) { readQueue(context) }
@@ -83,7 +101,94 @@ object WhatsAppStore {
         delete(context, STATE)
         delete(context, QUEUE)
         delete(context, HISTORY)  // the next agent mustn't see the previous agent's calls
+        delete(context, CUBE)     // nor get the previous agent's recordings
         Log.i(TAG, "WhatsApp queue and state cleared (agent changed)")
+    }
+
+    // ---------- Cube ACR recordings ----------
+
+    const val RECORDING_PENDING = "pending"
+    const val RECORDING_UPLOADED = "uploaded"
+    /** Server refused it (4xx), doesn't want it, file gone, or retried for 7 days. Never retried. */
+    const val RECORDING_DROPPED = "dropped"
+
+    /** One Cube file already handled (keyed by file name), and the call it belongs to. */
+    data class CubeRecord(
+        val clientKey: String,
+        val path: String,
+        val state: String,
+        val firstSeen: Long,
+    )
+
+    /** A Cube-only call was made at [at]; [counted] = WhatsApp tracking was on with notification access. */
+    data class FallbackMark(val at: Long, val counted: Boolean)
+
+    data class CubeState(
+        val files: Map<String, CubeRecord> = emptyMap(),
+        /** client_key -> whether the server still wants its recording (from need_recording_keys). */
+        val need: Map<String, Boolean> = emptyMap(),
+        val fallbacks: List<FallbackMark> = emptyList(),
+    )
+
+    fun cubeState(context: Context): CubeState = synchronized(lock) { readCube(context) }
+
+    /** Read-modify-write under the store lock; old records are pruned on the way. */
+    fun updateCube(context: Context, now: Long = System.currentTimeMillis(), change: (CubeState) -> CubeState) =
+        synchronized(lock) {
+            val next = change(readCube(context))
+            val keys = (readCalls(context, HISTORY) + readQueue(context)).map { it.clientKey }.toSet()
+            val pruned = next.copy(
+                files = next.files.filterValues { now - it.firstSeen <= CUBE_RECORD_MS },
+                need = next.need.filterKeys { it in keys },
+                fallbacks = next.fallbacks.filter { now - it.at <= CUBE_RECORD_MS },
+            )
+            write(context, CUBE, encodeCube(pruned).toString())
+        }
+
+    /** Every WhatsApp call known locally (history + queue), for matching recordings. */
+    fun allCalls(context: Context): List<QueuedCall> = synchronized(lock) {
+        val history = readCalls(context, HISTORY)
+        val inHistory = history.map { it.clientKey }.toSet()
+        history + readQueue(context).filter { it.clientKey !in inHistory }
+    }
+
+    private fun readCube(context: Context): CubeState {
+        val text = read(context, CUBE) ?: return CubeState()
+        return try {
+            val o = JSONObject(text)
+            val files = o.optJSONObject("files")
+            val need = o.optJSONObject("need")
+            CubeState(
+                files = files?.keys()?.asSequence()?.toList()?.associateWith { name ->
+                    val f = files.getJSONObject(name)
+                    CubeRecord(f.getString("client_key"), f.getString("path"), f.getString("state"), f.getLong("first_seen"))
+                }.orEmpty(),
+                need = need?.keys()?.asSequence()?.toList()?.associateWith { need.getBoolean(it) }.orEmpty(),
+                fallbacks = o.optJSONArray("fallbacks").objects().map {
+                    FallbackMark(it.getLong("at"), it.getBoolean("counted"))
+                },
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Corrupt $CUBE, starting empty: $e")
+            CubeState()
+        }
+    }
+
+    private fun encodeCube(s: CubeState) = JSONObject().apply {
+        put("files", JSONObject().apply {
+            s.files.forEach { (name, r) ->
+                put(name, JSONObject().apply {
+                    put("client_key", r.clientKey)
+                    put("path", r.path)
+                    put("state", r.state)
+                    put("first_seen", r.firstSeen)
+                })
+            }
+        })
+        put("need", JSONObject().apply { s.need.forEach { (k, v) -> put(k, v) } })
+        put("fallbacks", JSONArray().apply {
+            s.fallbacks.forEach { f -> put(JSONObject().put("at", f.at).put("counted", f.counted)) }
+        })
     }
 
     // ---------- files ----------
@@ -190,6 +295,8 @@ object WhatsAppStore {
                     startedAt = q.getLong("started_at"),
                     durationSec = q.getLong("duration_sec"),
                     phone = if (q.isNull("phone")) null else q.optString("phone").takeIf { it.isNotBlank() },
+                    connectedAt = q.optLongOrNull("connected_at"),
+                    source = q.optString("source", SOURCE_NOTIFICATION).ifBlank { SOURCE_NOTIFICATION },
                 )
             }
         } catch (e: Exception) {
@@ -209,6 +316,8 @@ object WhatsAppStore {
                 put("started_at", c.startedAt)
                 put("duration_sec", c.durationSec)
                 c.phone?.let { put("phone", it) }
+                c.connectedAt?.let { put("connected_at", it) }
+                put("source", c.source)
             })
         }
         write(context, name, arr.toString())
