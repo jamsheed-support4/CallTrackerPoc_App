@@ -251,8 +251,12 @@ object ApiClient {
                     val resumeFrom = parseServerTime(resumeRaw)
                     if (resumeRaw != null && resumeFrom == null)
                         Log.w(TAG, "Connect: unparseable resume_from=$resumeRaw, ignoring")
-                    when {
-                        lastAgent != null && lastAgent != userId -> {
+                    val plan = ConnectPlan.of(lastAgent, userId, hasLastSyncedId(context), System.currentTimeMillis())
+                    // Every successful connect, whichever branch: missed WhatsApp calls
+                    // notified before this moment are not recorded.
+                    edit.putLong(CONNECTED_AT, plan.connectedAt)
+                    when (plan.kind) {
+                        ConnectPlan.Kind.AGENT_CHANGED -> {
                             clearMarker(edit)
                             // WhatsApp calls tracked for the previous agent must not upload as this one's.
                             WhatsAppStore.clearAll(context)
@@ -260,12 +264,12 @@ object ApiClient {
                             WhatsAppRecordings.onAgentChanged(context)
                             Log.i(TAG, "Connect: agent changed, marker cleared -> baseline now")
                         }
-                        lastAgent == userId && hasLastSyncedId(context) -> {
+                        ConnectPlan.Kind.SAME_AGENT -> {
                             // Marker and any active resume filter (backlog not finished)
                             // are kept; the new resume_from is not used.
                             Log.i(TAG, "Connect: same agent, keeping marker ${getLastSyncedId(context)}")
                         }
-                        else -> {
+                        ConnectPlan.Kind.NO_MARKER -> {
                             clearMarker(edit)
                             if (resumeFrom != null) edit.putLong(RESUME_FROM, resumeFrom)
                             Log.i(TAG, "Connect: no marker for this agent, resume_from=$resumeRaw" +
@@ -631,6 +635,11 @@ object ApiClient {
     // backlog is fully synced.
     private const val MARKER_SET = "last_synced_id_set"
     private const val RESUME_FROM = "resume_from_ms"
+    private const val CONNECTED_AT = "connected_at_ms"
+
+    /** When this phone last connected successfully (epoch millis), or null if it never has. */
+    fun getConnectedAt(context: Context): Long? =
+        prefs(context).getLong(CONNECTED_AT, 0L).takeIf { it > 0L }
 
     private fun clearMarker(edit: SharedPreferences.Editor) {
         edit.remove("last_synced_id").remove(MARKER_SET).remove(RESUME_FROM)

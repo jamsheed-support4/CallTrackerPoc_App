@@ -31,7 +31,9 @@ object WhatsAppTracking {
 
     fun tracker(context: Context): WhatsAppCallTracker =
         tracker ?: synchronized(this) {
-            tracker ?: WhatsAppCallTracker(WhatsAppStore.trackerStore(context)).also { tracker = it }
+            tracker ?: context.applicationContext.let { app ->
+                WhatsAppCallTracker(WhatsAppStore.trackerStore(app)) { ApiClient.getConnectedAt(app) }
+            }.also { tracker = it }
         }
 
     // ---------- settings ----------

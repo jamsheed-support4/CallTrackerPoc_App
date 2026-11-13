@@ -56,7 +56,11 @@ interface TrackerStore {
  * Every method loads the state, applies one event and saves it again, so a
  * process restart between events loses nothing. Thread-safe.
  */
-class WhatsAppCallTracker(private val store: TrackerStore) {
+class WhatsAppCallTracker(
+    private val store: TrackerStore,
+    /** Last successful connect (read on each event, so a reconnect applies at once); null = never. */
+    private val connectedAt: () -> Long? = { null },
+) {
 
     companion object {
         /** How long a stopped ringing notification waits for "ongoing" before it counts as missed. */
@@ -197,6 +201,9 @@ class WhatsAppCallTracker(private val store: TrackerStore) {
         val pkg = n.packageName
         val at = n.whenMillis.takeIf { it > 0 } ?: now
         if (now - at > MARK_TTL_MS) return s
+        // Missed before this phone connected (e.g. shown again right after connect): not this session's.
+        val since = connectedAt()
+        if (since != null && at < since) return s
 
         // A ring that just stopped: this confirms it was missed.
         val pending = findPending(s, pkg, contact)

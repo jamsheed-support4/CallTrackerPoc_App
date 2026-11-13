@@ -14,6 +14,9 @@
 .cxx
 local.properties
 
+# Claude Code local files (worktrees, settings).
+.claude/
+
 # Release signing: never commit the keystore or its passwords.
 dialync-release.jks
 keystore.properties
