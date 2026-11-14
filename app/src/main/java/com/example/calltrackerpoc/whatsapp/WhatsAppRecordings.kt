@@ -133,19 +133,25 @@ object WhatsAppRecordings {
 
     /**
      * Pairs new Cube WhatsApp files with WhatsApp calls, or makes Cube-only calls
-     * for files nothing matched within 5 minutes. Returns true while a file is
-     * still waiting for its call (the caller schedules another run soon).
+     * for files nothing matched within 5 minutes; never while the tracker has a
+     * call with that contact in progress. Several files of one call: the longest
+     * is attached, the rest are recorded as fragments. Returns true while a file
+     * is still waiting for its call (the caller schedules another run soon).
      * Runs under WhatsAppSync's lock; touches the disk.
      */
     fun process(context: Context, now: Long = System.currentTimeMillis()): Boolean {
         if (!isEnabled(context) || !hasAllFilesAccess(context)) return false
         if (ApiClient.getToken(context) == null || !Consent.isAcknowledged(context)) return false
         val folder = folder(context) ?: return false
-        val found = whatsappFiles(folder)
+        val state = WhatsAppStore.cubeState(context)
+        // Audio length picks the longest of a call's files: read it only for new, finished files.
+        val found = whatsappFiles(folder).map { (file, seen) ->
+            val fresh = seen.name !in state.files && seen.size > 0 && now - seen.lastModified >= CubeMatcher.SETTLE_MS
+            file to if (fresh) seen.copy(durationMs = durationMs(file)) else seen
+        }
         if (found.isEmpty()) return false
         val paths = found.associate { (file, seen) -> seen.name to file }
 
-        val state = WhatsAppStore.cubeState(context)
         val taken = state.files.values.map { it.clientKey }.toSet()
         val calls = WhatsAppStore.allCalls(context).map { c ->
             WaCallCandidate(
@@ -157,10 +163,12 @@ object WhatsAppRecordings {
                 connectedAt = c.connectedAt,
                 durationSec = c.durationSec,
                 hasRecording = c.clientKey in taken || c.source == WhatsAppStore.SOURCE_CUBE,
+                cubeOnly = c.source == WhatsAppStore.SOURCE_CUBE,
             )
         }
+        val inProgress = WhatsAppStore.activeCalls(context).map { WaCallInProgress(it.contact, it.startedAt, it.connectedAt) }
         val since = since(context)
-        val plan = CubeMatcher.plan(found.map { it.second }, calls, state.files.keys, since, now)
+        val plan = CubeMatcher.plan(found.map { it.second }, calls, state.files.keys, since, now, inProgress)
         // Just written (the call ended moments ago): look again shortly.
         val settling = found.any { (_, s) ->
             s.name !in state.files && s.parsed.startedAt >= since && now - s.lastModified < CubeMatcher.SETTLE_MS
@@ -178,8 +186,16 @@ object WhatsAppRecordings {
             when (decision) {
                 is CubeDecision.Attach -> {
                     records[seen.name] = record(decision.clientKey, file, now)
-                    Log.i(TAG, "Cube recording ${seen.name} -> WhatsApp call ${decision.clientKey}")
+                    Log.i(TAG, "Cube recording ${seen.name} (${seen.audioMs / 1000}s) -> WhatsApp call ${decision.clientKey}")
                 }
+                is CubeDecision.Fragment -> {
+                    records[seen.name] = WhatsAppStore.CubeRecord(
+                        decision.clientKey, file.absolutePath, WhatsAppStore.RECORDING_FRAGMENT, now,
+                    )
+                    Log.i(TAG, "Cube recording ${seen.name} (${seen.audioMs / 1000}s): fragment of ${decision.clientKey}, not uploaded")
+                }
+                // The call's end queues a sync: no need to poll.
+                CubeDecision.WaitForCall -> Unit
                 CubeDecision.Fallback -> {
                     val call = fallbackCall(context, seen, file)
                     fallbackCalls += call
@@ -210,18 +226,18 @@ object WhatsAppRecordings {
             contact = contact,
             direction = "unknown",
             startedAt = p.startedAt,
-            durationSec = durationSec(file) ?: ((seen.lastModified - p.startedAt) / 1000).coerceAtLeast(0),
+            durationSec = seen.audioMs / 1000,
             phone = p.phoneRaw?.trim() ?: WhatsAppTracking.phoneFor(context, contact),
             connectedAt = p.startedAt,
             source = WhatsAppStore.SOURCE_CUBE,
         )
     }
 
-    private fun durationSec(file: File): Long? {
+    private fun durationMs(file: File): Long? {
         val r = MediaMetadataRetriever()
         return try {
             r.setDataSource(file.absolutePath)
-            r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.let { it / 1000 }
+            r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't read duration of ${file.name}: $e")
             null

@@ -83,10 +83,103 @@ class CubeMatcherTest {
         assertEquals(CubeDecision.Attach("B"), result[f2])
     }
 
-    @Test fun callAlreadyHavingRecording_isNotReused() {
+    @Test fun callAlreadyHavingRecording_laterFileIsFragment() {
+        // Not attached a second time, and not turned into a Cube-only call either.
         val f = cube("ashin Brdgn", startSec = 1, endSec = 40)
         val result = plan(listOf(f), listOf(call("A", connectSec = 0, hasRecording = true)), nowSec = 80)
-        assertEquals(CubeDecision.Wait, result.single().second)
+        assertEquals(CubeDecision.Fragment("A"), result.single().second)
+    }
+
+    @Test fun cubeOnlyCall_neverMatched() {
+        val f = cube("ashin Brdgn", startSec = 1, endSec = 40)
+        val cubeOnly = call("C", connectSec = 0, hasRecording = true).copy(cubeOnly = true)
+        assertEquals(CubeDecision.Wait, plan(listOf(f), listOf(cubeOnly), nowSec = 80).single().second)
+    }
+
+    // ---------- whole-call matching, calls in progress, split recordings ----------
+
+    /** Epoch millis of 2026-11-10 [h]:[m]:[s] IST. */
+    private fun at(h: Int, m: Int, s: Int) = LocalDateTime.of(2026, 11, 10, h, m, s).atZone(ist).toInstant().toEpochMilli()
+
+    /** A Cube file stamped [h]:[m]:[s], last written [writtenSec] later, [audioSec] long. */
+    private fun cubeAt(contact: String, h: Int, m: Int, s: Int, writtenSec: Long, audioSec: Long): CubeFileSeen {
+        val name = "whatsapp_20261110-%02d%02d%02d_$contact.amr".format(h, m, s)
+        return CubeFileSeen(name, at(h, m, s) + writtenSec * 1000, 1_000 + audioSec, CubeFileParser.parse(name, ist)!!, audioSec * 1000)
+    }
+
+    @Test fun realCase_splitRecordingOfSixMinuteCall_oneCallLongestFileNoFallback() {
+        // Incoming 21:10:05–21:16:14 (6:09). Cube saved a 1 s file at 21:10 and a 2 s file at 21:16.
+        val start = at(21, 10, 5)
+        val first = cubeAt("Umma", 21, 10, 6, writtenSec = 1, audioSec = 1)
+        val second = cubeAt("Umma", 21, 16, 12, writtenSec = 2, audioSec = 2)
+        val files = listOf(first, second)
+        val live = listOf(WaCallInProgress("Umma", start, start))
+        val done = listOf(WaCallCandidate("U", "Umma", null, "incoming", start, start, 369, hasRecording = false))
+        fun plan(now: Long, calls: List<WaCallCandidate>, inProgress: List<WaCallInProgress>) =
+            CubeMatcher.plan(files, calls, emptySet(), at(20, 0, 0), now, inProgress).toMap()
+
+        // 21:15:30: the first file is 5+ minutes old but the call is still in progress.
+        assertEquals(mapOf(first to CubeDecision.WaitForCall), plan(at(21, 15, 30), emptyList(), live))
+        // 21:16:20: the call has ended; the second file is still being written, so nothing is decided yet.
+        assertEquals(mapOf(first to CubeDecision.Wait), plan(at(21, 16, 20), done, emptyList()))
+        // 21:17:00: both files belong to the call; the 2 s one is attached, the 1 s one is a fragment.
+        val result = plan(at(21, 17, 0), done, emptyList())
+        assertEquals(mapOf(second to CubeDecision.Attach("U"), first to CubeDecision.Fragment("U")), result)
+        assertFalse(result.values.any { it == CubeDecision.Fallback })
+        // Much later (e.g. the sync didn't run for a while): still no fallback.
+        assertEquals(result, plan(at(22, 0, 0), done, emptyList()))
+    }
+
+    @Test fun realCase_firstFileAlreadyAttached_secondIsFragment() {
+        // A run between the two files attached the 1 s file: the 2 s file is a fragment, not a Cube-only call.
+        val start = at(21, 10, 5)
+        val second = cubeAt("Umma", 21, 16, 12, writtenSec = 2, audioSec = 2)
+        val done = listOf(WaCallCandidate("U", "Umma", null, "incoming", start, start, 369, hasRecording = true))
+        val result = CubeMatcher.plan(listOf(second), done, emptySet(), at(20, 0, 0), at(21, 30, 0))
+        assertEquals(CubeDecision.Fragment("U"), result.single().second)
+    }
+
+    @Test fun twentyMinuteCall_filesOnlyAtStart_waitThenAttachLongest() {
+        val a = cube("ashin Brdgn", startSec = 2, endSec = 5).copy(durationMs = 3_000)
+        val b = cube("ashin Brdgn", startSec = 40, endSec = 45).copy(durationMs = 5_000)
+        val live = listOf(WaCallInProgress("Ashin Brdgn", t(-10), t(0)))
+        // 12 minutes in: both files long settled, but the call is still going.
+        val during = CubeMatcher.plan(listOf(a, b), emptyList(), emptySet(), t(-3600), t(12 * 60), live)
+        assertEquals(listOf(a to CubeDecision.WaitForCall, b to CubeDecision.WaitForCall), during)
+        // Ended after 20 minutes: the longer file goes to the call.
+        val c = call("A", connectSec = 0, durationSec = 20 * 60)
+        val after = plan(listOf(a, b), listOf(c), nowSec = 20 * 60 + 60).toMap()
+        assertEquals(mapOf(b to CubeDecision.Attach("A"), a to CubeDecision.Fragment("A")), after)
+    }
+
+    @Test fun fileNearEndOfLongCall_matches() {
+        // 10-minute call; Cube's only file is stamped 9.5 minutes in.
+        val f = cube("ashin Brdgn", startSec = 570, endSec = 600)
+        val c = call("A", connectSec = 0, durationSec = 600)
+        assertEquals(CubeDecision.Attach("A"), plan(listOf(f), listOf(c), nowSec = 700).single().second)
+        // More than 2 minutes after hang-up: not this call.
+        val late = cube("ashin Brdgn", startSec = 600 + 121, endSec = 760)
+        assertEquals(CubeDecision.Fallback, plan(listOf(late), listOf(c), nowSec = 760 + 300).single().second)
+    }
+
+    @Test fun noNotificationCall_fallbackStillWorks() {
+        val f = cube("ashin Brdgn", startSec = 0, endSec = 60)
+        // Tracker has a call in progress, but with someone else, and one stuck for 7 hours.
+        val others = listOf(
+            WaCallInProgress("Someone else", t(0), t(0)),
+            WaCallInProgress("ashin Brdgn", t(-7 * 3600), t(-7 * 3600)),
+        )
+        val now = t(60) + FALLBACK_AFTER_MS
+        assertEquals(CubeDecision.Wait, CubeMatcher.plan(listOf(f), emptyList(), emptySet(), t(-3600), now - 1000, others).single().second)
+        assertEquals(CubeDecision.Fallback, CubeMatcher.plan(listOf(f), emptyList(), emptySet(), t(-3600), now, others).single().second)
+    }
+
+    @Test fun callInProgress_doesNotHoldBackFileFromBeforeIt() {
+        // Earlier unmatched file; a new call with the same contact started 10 minutes later.
+        val f = cube("ashin Brdgn", startSec = 0, endSec = 60)
+        val live = listOf(WaCallInProgress("ashin Brdgn", t(660), t(665)))
+        val result = CubeMatcher.plan(listOf(f), emptyList(), emptySet(), t(-3600), t(700), live)
+        assertEquals(CubeDecision.Fallback, result.single().second)
     }
 
     @Test fun noMatch_waitsThenFallsBackAfterFiveMinutes() {

@@ -89,6 +89,9 @@ object WhatsAppStore {
 
     fun queue(context: Context): List<QueuedCall> = synchronized(lock) { readQueue(context) }
 
+    /** WhatsApp calls the tracker has in progress (not in the queue or history until they end). */
+    fun activeCalls(context: Context): List<ActiveCall> = synchronized(lock) { readState(context).active }
+
     fun removeFromQueue(context: Context, clientKeys: Set<String>) = synchronized(lock) {
         writeQueue(context, readQueue(context).filter { it.clientKey !in clientKeys })
     }
@@ -111,6 +114,8 @@ object WhatsAppStore {
     const val RECORDING_UPLOADED = "uploaded"
     /** Server refused it (4xx), doesn't want it, file gone, or retried for 7 days. Never retried. */
     const val RECORDING_DROPPED = "dropped"
+    /** One of several Cube files of a call, not the longest: never uploaded, never a Cube-only call. */
+    const val RECORDING_FRAGMENT = "fragment"
 
     /** One Cube file already handled (keyed by file name), and the call it belongs to. */
     data class CubeRecord(

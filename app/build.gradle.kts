@@ -27,8 +27,8 @@ android {
         applicationId = "com.infinityhouse.dialync"
         minSdk = 26
         targetSdk = 37
-        versionCode = 4
-        versionName = "1.3.0"
+        versionCode = 5
+        versionName = "1.3.1"
 
         // Single production backend for both debug and release.
         buildConfigField(
