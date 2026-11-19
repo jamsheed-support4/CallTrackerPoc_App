@@ -54,6 +54,11 @@ sealed interface CubeDecision {
      * uploaded, never a Cube-only call.
      */
     data class Fragment(val clientKey: String) : CubeDecision
+    /**
+     * Cube recorded the ringing of this missed or unanswered (0 s) call: handled,
+     * never uploaded, never a Cube-only call.
+     */
+    data class Unanswered(val clientKey: String) : CubeDecision
     /** No notification call matched in time: create a Cube-only call for it. */
     data object Fallback : CubeDecision
     /** No match yet; the notification call may still arrive. */
@@ -94,7 +99,9 @@ object CubeMatcher {
      *   the longest by audio length; its other files are [CubeDecision.Fragment]s, as
      *   are files of a call that already has a recording. While another file of that
      *   call is still being written, the call's files wait.
-     * - No call → [CubeDecision.Wait], then [CubeDecision.Fallback] after [FALLBACK_AFTER_MS].
+     * - No answered call, but a missed or unanswered (0 s) call with that contact
+     *   at that time → [CubeDecision.Unanswered] (Cube recorded the ringing).
+     * - No call at all → [CubeDecision.Wait], then [CubeDecision.Fallback] after [FALLBACK_AFTER_MS].
      *
      * Skipped entirely (not returned): files of other apps, files already in
      * [processed], files from before [since] (recording switched on / agent
@@ -124,8 +131,9 @@ object CubeMatcher {
             }
             val call = findCall(f.parsed, calls)
             when {
-                call == null -> decisions[f.name] =
-                    if (now - f.lastModified >= FALLBACK_AFTER_MS) CubeDecision.Fallback else CubeDecision.Wait
+                call == null -> decisions[f.name] = findUnanswered(f.parsed, calls)
+                    ?.let { CubeDecision.Unanswered(it.clientKey) }
+                    ?: if (now - f.lastModified >= FALLBACK_AFTER_MS) CubeDecision.Fallback else CubeDecision.Wait
                 call.hasRecording -> decisions[f.name] = CubeDecision.Fragment(call.clientKey)
                 else -> byCall.getOrPut(call.clientKey) { mutableListOf() } += f
             }
@@ -152,11 +160,22 @@ object CubeMatcher {
      * already have a recording (the file is then a fragment). Cube-only calls are
      * never returned.
      */
-    fun findCall(file: CubeFile, calls: List<WaCallCandidate>): WaCallCandidate? {
+    fun findCall(file: CubeFile, calls: List<WaCallCandidate>): WaCallCandidate? =
+        nearest(file, calls.filter { isAnswered(it) })
+
+    /**
+     * The missed or unanswered (0 s) call whose ringing Cube recorded: same contact,
+     * Cube's timestamp within [MATCH_WINDOW_MS] of the call's start. Only asked
+     * when no answered call matched ([findCall] wins).
+     */
+    fun findUnanswered(file: CubeFile, calls: List<WaCallCandidate>): WaCallCandidate? =
+        nearest(file, calls.filter { !isAnswered(it) })
+
+    private fun nearest(file: CubeFile, calls: List<WaCallCandidate>): WaCallCandidate? {
         if (!isWhatsApp(file.app)) return null  // phone_ and other files never go to a WhatsApp call
         val at = file.startedAt
         return calls
-            .filter { !it.cubeOnly && isAnswered(it) }
+            .filter { !it.cubeOnly }
             .filter { sameContact(file, it.contact, it.phone) }
             .map { c ->
                 val gap = when {
@@ -193,20 +212,21 @@ object CubeMatcher {
         return false
     }
 
-    /** Case-insensitive, trimmed, runs of spaces collapsed; numbers compare by their last 10 digits. */
+    /**
+     * Names compare by [ContactNames.key] (case, punctuation, `/` vs `_`, spaces and
+     * emoji ignored); numbers compare by their last 10 digits.
+     */
     fun sameName(a: String, b: String): Boolean {
         if (WhatsAppCallRules.looksLikePhoneNumber(a) && WhatsAppCallRules.looksLikePhoneNumber(b)) {
             return sameNumber(a, b)
         }
-        return normalize(a).isNotEmpty() && normalize(a) == normalize(b)
+        return ContactNames.same(a, b)
     }
 
     private fun sameNumber(a: String, b: String): Boolean {
         if (!WhatsAppCallRules.looksLikePhoneNumber(a) || !WhatsAppCallRules.looksLikePhoneNumber(b)) return false
         return a.filter(Char::isDigit).takeLast(10) == b.filter(Char::isDigit).takeLast(10)
     }
-
-    private fun normalize(s: String) = s.trim().replace(Regex("\\s+"), " ").lowercase()
 
     /** Stable client_key for a Cube-only call: the same file always gives the same key. */
     fun fallbackClientKey(fileName: String, size: Long): String {

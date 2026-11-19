@@ -139,6 +139,66 @@ class CubeMatcherTest {
         assertEquals(CubeDecision.Fragment("U"), result.single().second)
     }
 
+    @Test fun realCase_slashesInContactName_cubeUnderscores_oneCallNoFallback() {
+        // Contact saved as id/year/name; Cube can't write "/" in a file name and used "_".
+        val contact = "861/2005/Sreepa S"
+        val start = at(11, 20, 0)
+        val file = cubeAt("861_2005_Sreepa S", 11, 20, 8, writtenSec = 240, audioSec = 240)
+        assertEquals("861_2005_Sreepa S", file.parsed.contactName)
+        val files = listOf(file)
+        val live = listOf(WaCallInProgress(contact, start, at(11, 20, 7)))
+        val done = listOf(WaCallCandidate("S", contact, null, "outgoing", start, at(11, 20, 7), 245, hasRecording = false))
+
+        // Call still going (or ended but not in history yet) 5+ minutes after the file settled: wait, no fallback.
+        val during = CubeMatcher.plan(files, emptyList(), emptySet(), at(10, 0, 0), at(11, 30, 0), live)
+        assertEquals(CubeDecision.WaitForCall, during.single().second)
+        // Call ended: the recording goes to the notification call.
+        val after = CubeMatcher.plan(files, done, emptySet(), at(10, 0, 0), at(11, 30, 0))
+        assertEquals(CubeDecision.Attach("S"), after.single().second)
+        // Much later: still the same call, never a Cube-only one.
+        assertEquals(after, CubeMatcher.plan(files, done, emptySet(), at(10, 0, 0), at(13, 0, 0)))
+        assertEquals("S", CubeMatcher.findCall(file.parsed, done)?.clientKey)
+    }
+
+    @Test fun nameCompare_ignoresCharactersCubeCantWriteAndEmoji() {
+        // WhatsApp title -> what Cube puts in the file name.
+        val pairs = listOf(
+            "Ravi: Sales" to "Ravi_ Sales",
+            "Who? Client" to "Who_ Client",
+            "A*B|C" to "A_B_C",
+            "Back\\slash \"Q\" <x>" to "Back_slash _Q_ _x_",
+            "Sreepa  S" to "Sreepa S",
+            "Anu 🌸 Kollam" to "Anu 🌸 Kollam",
+            "Anu 🌸 Kollam" to "Anu _ Kollam",
+            "😀 Binu" to "Binu",
+        )
+        for ((title, inFile) in pairs) {
+            val f = cube(inFile, startSec = 2, endSec = 62)
+            val c = call("A", contact = title, connectSec = 0)
+            assertEquals("$title vs $inFile", CubeDecision.Attach("A"), plan(listOf(f), listOf(c), nowSec = 100).single().second)
+            val live = listOf(WaCallInProgress(title, t(-10), t(0)))
+            assertEquals(
+                "in progress: $title vs $inFile",
+                CubeDecision.WaitForCall,
+                CubeMatcher.plan(listOf(f), emptyList(), emptySet(), t(-3600), t(1000), live).single().second,
+            )
+        }
+    }
+
+    @Test fun contactsDifferingOnlyByDigits_neverMatch() {
+        val f = cube("861_2005_Sreepa S", startSec = 2, endSec = 62)
+        for (other in listOf("862/2005/Sreepa S", "861/2006/Sreepa S", "8612005/Sreepa S", "861/2005/Sreepa S2")) {
+            val c = call("X", contact = other, connectSec = 0)
+            assertEquals(other, CubeDecision.Fallback, plan(listOf(f), listOf(c), nowSec = 62 + 300).single().second)
+            val live = listOf(WaCallInProgress(other, t(-10), t(0)))
+            assertEquals(
+                "in progress: $other",
+                CubeDecision.Fallback,
+                CubeMatcher.plan(listOf(f), emptyList(), emptySet(), t(-3600), t(62 + 300), live).single().second,
+            )
+        }
+    }
+
     @Test fun twentyMinuteCall_filesOnlyAtStart_waitThenAttachLongest() {
         val a = cube("ashin Brdgn", startSec = 2, endSec = 5).copy(durationMs = 3_000)
         val b = cube("ashin Brdgn", startSec = 40, endSec = 45).copy(durationMs = 5_000)
@@ -197,13 +257,44 @@ class CubeMatcherTest {
         assertEquals(CubeDecision.Fallback, plan(listOf(f), listOf(call("A", connectSec = 0)), nowSec = 1000).single().second)
     }
 
-    @Test fun missedCall_ignored() {
-        val f = cube("ashin Brdgn", startSec = 2, endSec = 60)
+    @Test fun unansweredOutgoing_15sCubeFile_handledNoFallback() {
+        // Agent called, nobody picked up: Cube recorded 15 s of ringing.
+        val f = cube("ashin Brdgn", startSec = 1, endSec = 16).copy(durationMs = 15_000)
+        val c = call("N", connectSec = null, startSec = 0, direction = "outgoing", durationSec = 0)
+        assertEquals(CubeDecision.Unanswered("N"), plan(listOf(f), listOf(c), nowSec = 16 + 31).single().second)
+        // Long after: still handled, never a Cube-only call.
+        assertEquals(CubeDecision.Unanswered("N"), plan(listOf(f), listOf(c), nowSec = 3600).single().second)
+        assertNull(CubeMatcher.findCall(f.parsed, listOf(c)))
+    }
+
+    @Test fun missedCall_7sCubeFile_handledNoFallback() {
+        val f = cube("ashin Brdgn", startSec = 0, endSec = 7).copy(durationMs = 7_000)
+        val c = call("M", connectSec = null, startSec = 0, direction = "missed", durationSec = 0)
+        assertEquals(CubeDecision.Unanswered("M"), plan(listOf(f), listOf(c), nowSec = 7 + 31).single().second)
+        assertEquals(CubeDecision.Unanswered("M"), plan(listOf(f), listOf(c), nowSec = 3600).single().second)
+    }
+
+    @Test fun unansweredCall_usesNormalisedNames() {
+        val f = cube("861_2005_Sreepa S", startSec = 2, endSec = 12)
+        val c = call("M", contact = "861/2005/Sreepa S", connectSec = null, startSec = 0, direction = "missed", durationSec = 0)
+        assertEquals(CubeDecision.Unanswered("M"), plan(listOf(f), listOf(c), nowSec = 3600).single().second)
+    }
+
+    @Test fun unansweredCall_otherContactOrTime_stillFallsBack() {
+        val f = cube("ashin Brdgn", startSec = 0, endSec = 10)
+        val otherContact = call("X", contact = "Someone else", connectSec = null, startSec = 0, direction = "missed", durationSec = 0)
+        val otherTime = call("Y", connectSec = null, startSec = 600, direction = "outgoing", durationSec = 0)
+        assertEquals(CubeDecision.Fallback, plan(listOf(f), listOf(otherContact, otherTime), nowSec = 10 + 300).single().second)
+    }
+
+    @Test fun answeredCallBeatsUnansweredOne() {
+        // Unanswered attempt, then a redial 30 s later that was answered: the file is the answered call's.
+        val f = cube("ashin Brdgn", startSec = 35, endSec = 95)
         val calls = listOf(
-            call("M", connectSec = null, startSec = 0, direction = "missed", durationSec = 0),
-            call("N", connectSec = null, startSec = 1, direction = "outgoing", durationSec = 0),  // not answered
+            call("N", connectSec = null, startSec = 0, direction = "outgoing", durationSec = 0),
+            call("A", connectSec = 34, startSec = 30),
         )
-        assertEquals(CubeDecision.Fallback, plan(listOf(f), calls, nowSec = 60 + 300).single().second)
+        assertEquals(CubeDecision.Attach("A"), plan(listOf(f), calls, nowSec = 200).single().second)
     }
 
     @Test fun alreadyProcessedFile_skipped() {

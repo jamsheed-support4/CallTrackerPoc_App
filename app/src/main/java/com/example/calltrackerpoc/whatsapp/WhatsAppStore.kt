@@ -116,6 +116,8 @@ object WhatsAppStore {
     const val RECORDING_DROPPED = "dropped"
     /** One of several Cube files of a call, not the longest: never uploaded, never a Cube-only call. */
     const val RECORDING_FRAGMENT = "fragment"
+    /** Cube recorded the ringing of a missed / unanswered call: never uploaded, never a Cube-only call. */
+    const val RECORDING_UNANSWERED = "unanswered"
 
     /** One Cube file already handled (keyed by file name), and the call it belongs to. */
     data class CubeRecord(

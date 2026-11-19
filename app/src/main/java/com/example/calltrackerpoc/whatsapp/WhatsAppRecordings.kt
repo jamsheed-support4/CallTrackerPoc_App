@@ -135,7 +135,9 @@ object WhatsAppRecordings {
      * Pairs new Cube WhatsApp files with WhatsApp calls, or makes Cube-only calls
      * for files nothing matched within 5 minutes; never while the tracker has a
      * call with that contact in progress. Several files of one call: the longest
-     * is attached, the rest are recorded as fragments. Returns true while a file
+     * is attached, the rest are recorded as fragments. Files that
+     * match a missed or unanswered (0 s) call are Cube's ringing recordings: never
+     * uploaded, never Cube-only calls. Returns true while a file
      * is still waiting for its call (the caller schedules another run soon).
      * Runs under WhatsAppSync's lock; touches the disk.
      */
@@ -193,6 +195,12 @@ object WhatsAppRecordings {
                         decision.clientKey, file.absolutePath, WhatsAppStore.RECORDING_FRAGMENT, now,
                     )
                     Log.i(TAG, "Cube recording ${seen.name} (${seen.audioMs / 1000}s): fragment of ${decision.clientKey}, not uploaded")
+                }
+                is CubeDecision.Unanswered -> {
+                    records[seen.name] = WhatsAppStore.CubeRecord(
+                        decision.clientKey, file.absolutePath, WhatsAppStore.RECORDING_UNANSWERED, now,
+                    )
+                    Log.i(TAG, "Cube recording ${seen.name} (${seen.audioMs / 1000}s): ringing of unanswered call ${decision.clientKey}, not uploaded")
                 }
                 // The call's end queues a sync: no need to poll.
                 CubeDecision.WaitForCall -> Unit

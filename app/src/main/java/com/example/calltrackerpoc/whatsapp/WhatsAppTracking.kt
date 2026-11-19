@@ -126,7 +126,7 @@ object WhatsAppTracking {
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) ==
             PackageManager.PERMISSION_GRANTED
 
-    /** The title is the number itself (unsaved contact), or one saved contact with that exact name has one number. */
+    /** The title is the number itself (unsaved contact), or one saved contact with the same name ([ContactNames.key]) has one number. */
     fun phoneFor(context: Context, contact: String): String? {
         if (WhatsAppCallRules.looksLikePhoneNumber(contact)) return contact.trim()
         return try {
@@ -140,14 +140,23 @@ object WhatsAppTracking {
     private fun lookupPhoneNumber(context: Context, name: String): String? {
         if (!hasContactsPermission(context)) return null
         val resolver = context.contentResolver
+        // Compared by ContactNames.key, not SQL equality: a Cube-only call's name has
+        // "_" where the saved contact has "/" ("861_2005_Sreepa S" vs "861/2005/Sreepa S").
+        val key = ContactNames.key(name)
+        if (key.isEmpty()) return null
         val ids = mutableSetOf<Long>()
         resolver.query(
             ContactsContract.Contacts.CONTENT_URI,
-            arrayOf(ContactsContract.Contacts._ID),
-            "${ContactsContract.Contacts.DISPLAY_NAME} = ?",
-            arrayOf(name),
+            arrayOf(ContactsContract.Contacts._ID, ContactsContract.Contacts.DISPLAY_NAME),
+            "${ContactsContract.Contacts.HAS_PHONE_NUMBER} = 1",
             null,
-        )?.use { c -> while (c.moveToNext()) ids += c.getLong(0) }
+            null,
+        )?.use { c ->
+            while (c.moveToNext()) {
+                val display = c.getString(1) ?: continue
+                if (ContactNames.key(display) == key) ids += c.getLong(0)
+            }
+        }
         if (ids.size != 1) return null  // no match, or ambiguous
 
         val numbers = mutableMapOf<String, String>()  // last 10 digits -> number to send
