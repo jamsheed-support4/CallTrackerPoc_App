@@ -88,4 +88,47 @@ class WhatsAppCallRulesTest {
             WhatsAppCallRules.patterns = saved
         }
     }
+
+    @Test fun combinedMissed_countTitleOrNameList() {
+        val combined = missed(title = "2 missed voice calls", whenMillis = T0, text = "Team, Sreehari").copy(actions = emptyList())
+        assertEquals(WaCallKind.COMBINED_MISSED, WhatsAppCallRules.classify(combined))
+        // Count title alone is enough, whatever the actions.
+        assertEquals(WaCallKind.COMBINED_MISSED,
+            WhatsAppCallRules.classify(missed(title = "3 missed video calls", whenMillis = T0, text = "A, B, C")))
+        assertEquals(WaCallKind.COMBINED_MISSED,
+            WhatsAppCallRules.classify(missed(title = "2 missed calls", whenMillis = T0, text = "A, B")))
+        // No Call back and a list of names, even with an unknown title.
+        assertEquals(WaCallKind.COMBINED_MISSED,
+            WhatsAppCallRules.classify(missed(title = "WhatsApp", whenMillis = T0, text = "Alice, Bob").copy(actions = emptyList())))
+        // Ordinary per-contact missed notifications, including a count in the text.
+        assertEquals(WaCallKind.MISSED, WhatsAppCallRules.classify(missed(title = "Sreehari", whenMillis = T0, text = "2 missed calls")))
+        assertEquals(WaCallKind.MISSED, WhatsAppCallRules.classify(missed(title = "Smith, John", whenMillis = T0)))
+        assertEquals(WaCallKind.MISSED,
+            WhatsAppCallRules.classify(missed(title = "Team", whenMillis = T0, text = "Missed call from Sindhu Chechi")))
+    }
+
+    @Test fun combinedMissedIgnoresTheSummaryFlag() {
+        val n = missed(title = "Alice", whenMillis = T0, summary = true)
+        assertEquals(WaCallKind.MISSED, WhatsAppCallRules.classify(n))
+    }
+
+    @Test fun groupCallRinging_ignoreOpenIsRingingNotOutgoing() {
+        val heads = outgoing(title = "Team", text = "Group voice call from Sindhu…").copy(actions = listOf("Ignore", "Open"))
+        assertEquals(WaCallKind.RINGING, WhatsAppCallRules.classify(heads))
+        // The group text alone (no actions) is ringing too, voice or video.
+        assertEquals(WaCallKind.RINGING,
+            WhatsAppCallRules.classify(heads.copy(actions = emptyList(), text = "Group video call from Sindhu…")))
+        assertTrue(WhatsAppCallRules.isGroupCall(heads))
+        assertFalse(WhatsAppCallRules.isGroupCall(ringing()))
+        assertFalse(WhatsAppCallRules.isGroupCall(outgoing()))
+    }
+
+    @Test fun groupCallOngoingTexts() {
+        for (text in listOf("Ongoing group voice call", "Voice call - waiting for others…")) {
+            val n = ongoing(title = "Team", whenMillis = T0).copy(text = text)
+            assertEquals(text, WaCallKind.ONGOING, WhatsAppCallRules.classify(n))
+            assertEquals(text, WaCallKind.ONGOING, WhatsAppCallRules.classify(n.copy(chronometer = false)))
+            assertTrue(text, WhatsAppCallRules.isGroupCall(n))
+        }
+    }
 }

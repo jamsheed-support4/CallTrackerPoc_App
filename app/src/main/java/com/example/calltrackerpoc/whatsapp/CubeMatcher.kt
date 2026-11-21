@@ -44,6 +44,8 @@ data class CubeFileSeen(
 ) {
     /** Audio length, or how long Cube was writing it when the metadata can't be read. */
     val audioMs: Long get() = durationMs ?: (lastModified - parsed.startedAt).coerceAtLeast(0)
+    /** Readable, non-zero audio length: only such a file is ever attached to an answered call. */
+    val hasAudio: Boolean get() = (durationMs ?: 0) > 0
 }
 
 sealed interface CubeDecision {
@@ -59,6 +61,17 @@ sealed interface CubeDecision {
      * never uploaded, never a Cube-only call.
      */
     data class Unanswered(val clientKey: String) : CubeDecision
+    /**
+     * Matched this missed or unanswered call, but too long to be its ringing
+     * (> [CubeMatcher.MAX_RINGING_MS], e.g. Cube stuck recording): never discarded,
+     * uploaded as a Cube-only call like [Fallback].
+     */
+    data class LongOnUnanswered(val clientKey: String) : CubeDecision
+    /**
+     * Belongs to this answered call but has no audio (0 s or unreadable length):
+     * handled, never uploaded, never a Cube-only call.
+     */
+    data class Empty(val clientKey: String) : CubeDecision
     /** No notification call matched in time: create a Cube-only call for it. */
     data object Fallback : CubeDecision
     /** No match yet; the notification call may still arrive. */
@@ -76,8 +89,18 @@ sealed interface CubeDecision {
  */
 object CubeMatcher {
 
-    /** Cube's timestamp must lie within the call (connect or start to hang-up), give or take this. */
+    /** Cube's timestamp may lie at most this long after the call's hang-up. */
     const val MATCH_WINDOW_MS = 2 * 60_000L
+    /**
+     * ...and at most this long before the call's start (same rule as the backend):
+     * a rejected attempt's file 46 s before a later answered call is not that call's.
+     */
+    const val EARLY_WINDOW_MS = 15_000L
+    /**
+     * A file matched to a missed / unanswered call is discarded as its ringing only up
+     * to this length (same rule as the backend); longer ones become Cube-only calls.
+     */
+    const val MAX_RINGING_MS = 90_000L
     /** A file modified more recently than this may still be written. */
     const val SETTLE_MS = 30_000L
     /** Unmatched this long after the file was last written: the notification call isn't coming. */
@@ -96,11 +119,14 @@ object CubeMatcher {
      * - The tracker has a call with the file's contact in progress → [CubeDecision.WaitForCall]:
      *   the call has no history entry until it ends, and Cube may split it into several files.
      * - Each file goes to the call it lies in (see [findCall]). A call takes one file:
-     *   the longest by audio length; its other files are [CubeDecision.Fragment]s, as
-     *   are files of a call that already has a recording. While another file of that
-     *   call is still being written, the call's files wait.
+     *   the longest of those with audio ([CubeFileSeen.hasAudio]); its other files are
+     *   [CubeDecision.Fragment]s, as are files of a call that already has a recording.
+     *   Files without audio are [CubeDecision.Empty], never attached. While another
+     *   file of that call is still being written, the call's files wait.
      * - No answered call, but a missed or unanswered (0 s) call with that contact
-     *   at that time → [CubeDecision.Unanswered] (Cube recorded the ringing).
+     *   at that time → [CubeDecision.Unanswered] (Cube recorded the ringing) when at most
+     *   [MAX_RINGING_MS] long; longer → [CubeDecision.Wait], then
+     *   [CubeDecision.LongOnUnanswered] after [FALLBACK_AFTER_MS] (uploaded as a Cube-only call).
      * - No call at all → [CubeDecision.Wait], then [CubeDecision.Fallback] after [FALLBACK_AFTER_MS].
      *
      * Skipped entirely (not returned): files of other apps, files already in
@@ -131,9 +157,15 @@ object CubeMatcher {
             }
             val call = findCall(f.parsed, calls)
             when {
-                call == null -> decisions[f.name] = findUnanswered(f.parsed, calls)
-                    ?.let { CubeDecision.Unanswered(it.clientKey) }
-                    ?: if (now - f.lastModified >= FALLBACK_AFTER_MS) CubeDecision.Fallback else CubeDecision.Wait
+                call == null -> {
+                    val unanswered = findUnanswered(f.parsed, calls)
+                    decisions[f.name] = when {
+                        unanswered != null && f.audioMs <= MAX_RINGING_MS -> CubeDecision.Unanswered(unanswered.clientKey)
+                        now - f.lastModified < FALLBACK_AFTER_MS -> CubeDecision.Wait
+                        unanswered != null -> CubeDecision.LongOnUnanswered(unanswered.clientKey)
+                        else -> CubeDecision.Fallback
+                    }
+                }
                 call.hasRecording -> decisions[f.name] = CubeDecision.Fragment(call.clientKey)
                 else -> byCall.getOrPut(call.clientKey) { mutableListOf() } += f
             }
@@ -144,9 +176,14 @@ object CubeMatcher {
                 group.forEach { decisions[it.name] = CubeDecision.Wait }
                 continue
             }
-            val longest = group.maxWith(compareBy<CubeFileSeen> { it.audioMs }.thenBy { it.size })
+            val longest = group.filter { it.hasAudio }
+                .maxWithOrNull(compareBy<CubeFileSeen> { it.audioMs }.thenBy { it.size })
             group.forEach {
-                decisions[it.name] = if (it === longest) CubeDecision.Attach(key) else CubeDecision.Fragment(key)
+                decisions[it.name] = when {
+                    it === longest -> CubeDecision.Attach(key)
+                    !it.hasAudio -> CubeDecision.Empty(key)
+                    else -> CubeDecision.Fragment(key)
+                }
             }
         }
         return ready.map { it to decisions.getValue(it.name) }
@@ -154,8 +191,9 @@ object CubeMatcher {
 
     /**
      * The answered notification call this recording belongs to: same contact, and
-     * Cube's timestamp between the call's connect (or start) time and its hang-up,
-     * give or take [MATCH_WINDOW_MS]. A call that contains the timestamp beats one
+     * Cube's timestamp between the call's start and its hang-up, at most
+     * [EARLY_WINDOW_MS] before the start or [MATCH_WINDOW_MS] after the hang-up.
+     * A call that contains the timestamp beats one
      * that only comes close; then the nearest connect time wins. The call may
      * already have a recording (the file is then a fragment). Cube-only calls are
      * never returned.
@@ -165,7 +203,8 @@ object CubeMatcher {
 
     /**
      * The missed or unanswered (0 s) call whose ringing Cube recorded: same contact,
-     * Cube's timestamp within [MATCH_WINDOW_MS] of the call's start. Only asked
+     * Cube's timestamp at most [EARLY_WINDOW_MS] before the call's start or
+     * [MATCH_WINDOW_MS] after it. Only asked
      * when no answered call matched ([findCall] wins).
      */
     fun findUnanswered(file: CubeFile, calls: List<WaCallCandidate>): WaCallCandidate? =
@@ -177,15 +216,16 @@ object CubeMatcher {
         return calls
             .filter { !it.cubeOnly }
             .filter { sameContact(file, it.contact, it.phone) }
-            .map { c ->
+            .mapNotNull { c ->
+                // Start = ring / dial start (the backend's started_at), never after connect.
+                val start = minOf(c.startedAt, c.from)
                 val gap = when {
-                    at < c.from -> c.from - at
-                    at > c.endedAt -> at - c.endedAt
+                    at < start -> (start - at).takeIf { it <= EARLY_WINDOW_MS }
+                    at > c.endedAt -> (at - c.endedAt).takeIf { it <= MATCH_WINDOW_MS }
                     else -> 0L
-                }
+                } ?: return@mapNotNull null
                 Triple(c, gap, abs(c.from - at))
             }
-            .filter { it.second <= MATCH_WINDOW_MS }
             .minWithOrNull(compareBy<Triple<WaCallCandidate, Long, Long>> { it.second }.thenBy { it.third })
             ?.first
     }
@@ -194,7 +234,7 @@ object CubeMatcher {
     private fun duringCallInProgress(file: CubeFile, inProgress: List<WaCallInProgress>, now: Long) =
         inProgress.any {
             now - it.startedAt <= MAX_IN_PROGRESS_MS &&
-                file.startedAt >= it.startedAt - MATCH_WINDOW_MS &&
+                file.startedAt >= it.startedAt - EARLY_WINDOW_MS &&
                 sameContact(file, it.contact, null)
         }
 

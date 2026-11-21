@@ -42,6 +42,8 @@ object WhatsAppStore {
         val connectedAt: Long? = null,
         /** "notification" (listener) or "cube" (Cube-only call made from a recording). */
         val source: String = SOURCE_NOTIFICATION,
+        /** A WhatsApp group call ([contact] is the group name). */
+        val isGroup: Boolean = false,
     )
 
     const val SOURCE_NOTIFICATION = "notification"
@@ -92,6 +94,21 @@ object WhatsAppStore {
     /** WhatsApp calls the tracker has in progress (not in the queue or history until they end). */
     fun activeCalls(context: Context): List<ActiveCall> = synchronized(lock) { readState(context).active }
 
+    /**
+     * Sets the number of calls still in the queue that have none (client_key → number),
+     * and of the same calls in the history (display). Calls no longer queued (uploaded)
+     * are left alone, so nothing already sent changes or is sent again.
+     */
+    fun setPhones(context: Context, phones: Map<String, String>) = synchronized(lock) {
+        if (phones.isEmpty()) return@synchronized
+        val queue = readQueue(context)
+        val keys = queue.filter { it.phone == null && it.clientKey in phones }.map { it.clientKey }.toSet()
+        if (keys.isEmpty()) return@synchronized
+        fun fill(c: QueuedCall) = if (c.clientKey in keys && c.phone == null) c.copy(phone = phones.getValue(c.clientKey)) else c
+        writeQueue(context, queue.map(::fill))
+        writeCalls(context, HISTORY, readCalls(context, HISTORY).map(::fill))
+    }
+
     fun removeFromQueue(context: Context, clientKeys: Set<String>) = synchronized(lock) {
         writeQueue(context, readQueue(context).filter { it.clientKey !in clientKeys })
     }
@@ -118,6 +135,8 @@ object WhatsAppStore {
     const val RECORDING_FRAGMENT = "fragment"
     /** Cube recorded the ringing of a missed / unanswered call: never uploaded, never a Cube-only call. */
     const val RECORDING_UNANSWERED = "unanswered"
+    /** Matched an answered call but has no audio (0 s / unreadable length): never uploaded. */
+    const val RECORDING_EMPTY = "empty"
 
     /** One Cube file already handled (keyed by file name), and the call it belongs to. */
     data class CubeRecord(
@@ -243,6 +262,7 @@ object WhatsAppStore {
                         connectedAt = a.optLongOrNull("connected_at"),
                         keys = a.optJSONArray("keys").strings().toSet(),
                         ringEndedAt = a.optLongOrNull("ring_ended_at"),
+                        isGroup = a.optBoolean("is_group", false),
                     )
                 },
                 missed = o.optJSONArray("missed").objects().map { m ->
@@ -271,6 +291,7 @@ object WhatsAppStore {
                     a.connectedAt?.let { put("connected_at", it) }
                     put("keys", JSONArray(a.keys.toList()))
                     a.ringEndedAt?.let { put("ring_ended_at", it) }
+                    if (a.isGroup) put("is_group", true)
                 })
             }
         })
@@ -304,6 +325,7 @@ object WhatsAppStore {
                     phone = if (q.isNull("phone")) null else q.optString("phone").takeIf { it.isNotBlank() },
                     connectedAt = q.optLongOrNull("connected_at"),
                     source = q.optString("source", SOURCE_NOTIFICATION).ifBlank { SOURCE_NOTIFICATION },
+                    isGroup = q.optBoolean("is_group", false),
                 )
             }
         } catch (e: Exception) {
@@ -325,6 +347,7 @@ object WhatsAppStore {
                 c.phone?.let { put("phone", it) }
                 c.connectedAt?.let { put("connected_at", it) }
                 put("source", c.source)
+                put("is_group", c.isGroup)
             })
         }
         write(context, name, arr.toString())

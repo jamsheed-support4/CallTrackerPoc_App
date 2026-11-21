@@ -13,10 +13,12 @@ import java.util.Locale
  * The last [MAX] raw WhatsApp CALL notifications, for tuning the rules on real
  * phones. Only notifications that passed [WhatsAppCallRules.isCallCandidate]
  * are logged, so message notifications (and their content) never get here.
+ * Also holds a few matcher notes ([note]).
  */
 object WhatsAppDebugLog {
 
     const val MAX = 200
+    private const val NOTE = "note"
     private const val FILE = "debug_log.json"
     private val lock = Any()
 
@@ -35,11 +37,21 @@ object WhatsAppDebugLog {
         val ongoingFlag: Boolean,
         val groupSummary: Boolean,
         val whenMillis: Long,
+        /** [WhatsAppCallRules.isGroupCall] for this notification. */
+        val isGroup: Boolean = false,
     )
 
     fun add(context: Context, event: String, n: WaNotification, kind: WaCallKind?, now: Long) {
         val e = Entry(now, event, n.packageName, kind?.name, n.category, n.channelId, n.key, n.title, n.text,
-            n.actions, n.chronometer, n.ongoingFlag, n.isGroupSummary, n.whenMillis)
+            n.actions, n.chronometer, n.ongoingFlag, n.isGroupSummary, n.whenMillis, WhatsAppCallRules.isGroupCall(n))
+        synchronized(lock) {
+            write(context, (read(context) + e).takeLast(MAX))
+        }
+    }
+
+    /** A matcher event worth seeing next to the notifications (e.g. a long Cube file kept on a missed call). */
+    fun note(context: Context, text: String, now: Long) {
+        val e = Entry(now, NOTE, "", null, null, null, "", null, text, emptyList(), false, false, false, 0)
         synchronized(lock) {
             write(context, (read(context) + e).takeLast(MAX))
         }
@@ -52,11 +64,12 @@ object WhatsAppDebugLog {
 
     fun format(e: Entry): String {
         val t = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date(e.time))
+        if (e.event == NOTE) return "$t NOTE ${e.text.orEmpty()}"
         val w = if (e.whenMillis > 0) SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(e.whenMillis)) else "-"
         return "$t ${e.event.uppercase()} ${e.pkg} kind=${e.kind ?: "-"} cat=${e.category ?: "-"} " +
             "channel=${e.channelId ?: "-"} title=\"${e.title.orEmpty()}\" text=\"${e.text.orEmpty()}\" " +
             "actions=${e.actions} chrono=${e.chronometer} ongoing=${e.ongoingFlag} " +
-            "summary=${e.groupSummary} when=$w key=${e.key}"
+            "summary=${e.groupSummary} group=${e.isGroup} when=$w key=${e.key}"
     }
 
     fun export(context: Context): String =
@@ -89,6 +102,7 @@ object WhatsAppDebugLog {
                     ongoingFlag = o.optBoolean("ongoing"),
                     groupSummary = o.optBoolean("summary"),
                     whenMillis = o.optLong("when"),
+                    isGroup = o.optBoolean("is_group"),
                 )
             }
         }
@@ -114,6 +128,7 @@ object WhatsAppDebugLog {
                 put("ongoing", e.ongoingFlag)
                 put("summary", e.groupSummary)
                 put("when", e.whenMillis)
+                put("is_group", e.isGroup)
             })
         }
         val f = atomic(context)

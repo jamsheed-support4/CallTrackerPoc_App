@@ -26,7 +26,16 @@ data class WaNotification(
 )
 
 /** What a WhatsApp call notification means. */
-enum class WaCallKind { RINGING, OUTGOING, ONGOING, MISSED, OTHER_CALL }
+enum class WaCallKind {
+    RINGING, OUTGOING, ONGOING, MISSED,
+    /**
+     * One missed notification standing for several calls of different contacts
+     * ("2 missed voice calls" / "Group, Sreehari"). Never a call: each call is
+     * recorded from its own ringing or per-contact notification.
+     */
+    COMBINED_MISSED,
+    OTHER_CALL,
+}
 
 /**
  * Text and action-title patterns, lowercase. English only for now; another
@@ -40,10 +49,24 @@ data class WaCallPatterns(
     val declineActions: List<String>,
     val hangUpActions: List<String>,
     val callBackActions: List<String>,
+    /**
+     * Actions of the silent "incoming call" heads-up WhatsApp posts while a group
+     * call rings ([Ignore, Open]). Still ringing: NOT answered, not outgoing.
+     */
+    val ignoreActions: List<String>,
     val incomingText: List<String>,
     val outgoingText: List<String>,
     val ongoingText: List<String>,
     val missedText: List<String>,
+    /** Text of a ringing group call: "Group voice call from Sindhu…". */
+    val groupIncomingText: List<String>,
+    /** Text that marks any group-call notification (ringing, ongoing, missed). */
+    val groupText: List<String>,
+    /**
+     * Titles of a combined missed notification after a leading count:
+     * "2 missed voice calls" = "2 " + "missed voice calls".
+     */
+    val combinedMissedTitles: List<String>,
     /** Titles that are the app name rather than a contact (summaries). */
     val appTitles: List<String>,
 ) {
@@ -54,10 +77,22 @@ data class WaCallPatterns(
             declineActions = listOf("decline", "reject"),
             hangUpActions = listOf("hang up", "end call", "end"),
             callBackActions = listOf("call back"),
+            ignoreActions = listOf("ignore"),
             incomingText = listOf("incoming voice call", "incoming video call", "incoming call"),
             outgoingText = listOf("calling", "ringing"),
-            ongoingText = listOf("ongoing voice call", "ongoing video call", "ongoing call"),
+            ongoingText = listOf(
+                "ongoing voice call", "ongoing video call", "ongoing call",
+                "ongoing group voice call", "ongoing group video call",
+                "voice call - waiting for others", "video call - waiting for others",
+            ),
             missedText = listOf("missed voice call", "missed video call", "missed call"),
+            groupIncomingText = listOf("group voice call from", "group video call from"),
+            groupText = listOf(
+                "group voice call", "group video call",  // ringing ("… from X") and ongoing
+                "waiting for others",                    // ongoing, alone in the group call
+                "missed call from", "missed voice call from", "missed video call from",  // missed in a group
+            ),
+            combinedMissedTitles = listOf("missed voice calls", "missed video calls", "missed calls"),
             appTitles = listOf("whatsapp", "whatsapp business"),
         )
     }
@@ -101,14 +136,41 @@ object WhatsAppCallRules {
         val text = n.text.orEmpty().lowercase()
         val hasAnswer = n.actions.any { matchesAction(it, p.answerActions) }
         val hasHangUp = n.actions.any { matchesAction(it, p.hangUpActions) }
+        val hasIgnore = n.actions.any { matchesAction(it, p.ignoreActions) }
 
-        if (n.category == CATEGORY_MISSED_CALL) return WaCallKind.MISSED
-        if (!hasAnswer && !hasHangUp && !n.chronometer && p.missedText.any { it in text }) return WaCallKind.MISSED
-        if (hasAnswer || (!n.chronometer && p.incomingText.any { it in text })) return WaCallKind.RINGING
+        if (n.category == CATEGORY_MISSED_CALL) return missedKind(n)
+        if (!hasAnswer && !hasHangUp && !n.chronometer && p.missedText.any { it in text }) return missedKind(n)
+        // Group calls ring as [Decline, Answer] AND as a silent [Ignore, Open] heads-up
+        // ("Group voice call from X…", category call, no chronometer). Both are ringing:
+        // a group call is answered only when the ONGOING notification shows up.
+        val incomingText = p.incomingText.any { it in text } || p.groupIncomingText.any { it in text }
+        if (hasAnswer || (hasIgnore && !hasHangUp) || (!n.chronometer && incomingText)) return WaCallKind.RINGING
         if (n.chronometer || p.ongoingText.any { it in text }) return WaCallKind.ONGOING
         // A call notification while not ringing: hang-up only, "Calling…", "Ringing…".
         if (hasHangUp || p.outgoingText.any { it in text } || n.category == CATEGORY_CALL) return WaCallKind.OUTGOING
         return WaCallKind.OTHER_CALL
+    }
+
+    /**
+     * A missed notification covering several contacts is [WaCallKind.COMBINED_MISSED]:
+     * its title is a count ("2 missed voice calls"), or it has no "Call back" and its
+     * text is a comma-separated list of names. The group-summary flag is NOT used:
+     * WhatsApp sets it on ordinary ringing notifications too.
+     */
+    private fun missedKind(n: WaNotification): WaCallKind {
+        val p = patterns
+        val title = n.title.orEmpty().trim().lowercase()
+        val text = n.text.orEmpty().trim().lowercase()
+        val countTitle = p.combinedMissedTitles.any { Regex("""^\d+\s+${Regex.escape(it)}$""").matches(title) }
+        val hasCallBack = n.actions.any { matchesAction(it, p.callBackActions) }
+        val nameList = "," in text && p.missedText.none { it in text }
+        return if (countTitle || (!hasCallBack && nameList)) WaCallKind.COMBINED_MISSED else WaCallKind.MISSED
+    }
+
+    /** A notification of a WhatsApp group call (the title is then the group name). */
+    fun isGroupCall(n: WaNotification): Boolean {
+        val text = n.text.orEmpty().lowercase()
+        return patterns.groupText.any { it in text }
     }
 
     /** Contact (or group) name from the title; null when the title is empty or the app name. */

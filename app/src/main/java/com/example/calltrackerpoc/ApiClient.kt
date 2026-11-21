@@ -411,6 +411,8 @@ object ApiClient {
                     put("direction", c.direction)
                     put("started_at", iso.format(java.util.Date(c.startedAt)))
                     put("duration_sec", c.durationSec)
+                    // Optional; the server ignores fields it doesn't know yet.
+                    put("is_group", c.isGroup)
                 })
             }
             val payload = JSONObject().apply {
@@ -451,7 +453,10 @@ object ApiClient {
     suspend fun heartbeat(context: Context): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             val token = getToken(context) ?: return@withContext Result.failure(Exception("Not logged in"))
-            val body = JSONObject().put("recording_sources", RecordingSources.json(context))
+            val body = JSONObject()
+                .put("recording_sources", RecordingSources.json(context))
+                // Without it WhatsApp calls with saved contacts have no number.
+                .put("contacts_permission", com.example.calltrackerpoc.whatsapp.WhatsAppTracking.hasContactsPermission(context))
             val request = Request.Builder()
                 .url("$BASE_URL/sync/heartbeat")
                 .addHeader("Authorization", "Bearer $token")

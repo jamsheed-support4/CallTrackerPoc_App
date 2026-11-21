@@ -113,10 +113,11 @@ object WhatsAppTracking {
                 durationSec = c.durationSec,
                 phone = phoneFor(app, c.contact),
                 connectedAt = c.connectedAt,
+                isGroup = c.isGroup,
             )
         }
         WhatsAppStore.enqueue(app, queued)
-        Log.i(TAG, "Queued ${queued.size} WhatsApp call(s): ${queued.joinToString { "${it.direction}/${it.durationSec}s" }}")
+        Log.i(TAG, "Queued ${queued.size} WhatsApp call(s): ${queued.joinToString { "${it.direction}/${it.durationSec}s${if (it.isGroup) "/group" else ""}" }}")
         WhatsAppSyncWorker.enqueue(app)
     }
 
@@ -126,7 +127,32 @@ object WhatsAppTracking {
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) ==
             PackageManager.PERMISSION_GRANTED
 
-    /** The title is the number itself (unsaved contact), or one saved contact with the same name ([ContactNames.key]) has one number. */
+    private const val CONTACTS_SKIPPED = "contacts_skipped"
+    private const val CONTACTS_ASKED = "contacts_asked"
+
+    /** The agent tapped "Skip" on the contacts step in Setup: not asked again by itself. */
+    fun isContactsSkipped(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(CONTACTS_SKIPPED, false)
+
+    fun setContactsSkipped(context: Context, skipped: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(CONTACTS_SKIPPED, skipped).apply()
+    }
+
+    /**
+     * True the first time only: Setup asks for contacts by itself once (right after
+     * call-log access, or on opening Setup when that's already allowed).
+     */
+    fun takeContactsAutoAsk(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(CONTACTS_ASKED, false)) return false
+        prefs.edit().putBoolean(CONTACTS_ASKED, true).apply()
+        return true
+    }
+
+    /**
+     * The title is the number itself (unsaved contact), or the saved contacts with the
+     * same name ([ContactNames.key]) all have the same number ([PhoneNumbers.pick]).
+     */
     fun phoneFor(context: Context, contact: String): String? {
         if (WhatsAppCallRules.looksLikePhoneNumber(contact)) return contact.trim()
         return try {
@@ -157,26 +183,42 @@ object WhatsAppTracking {
                 if (ContactNames.key(display) == key) ids += c.getLong(0)
             }
         }
-        if (ids.size != 1) return null  // no match, or ambiguous
+        if (ids.isEmpty()) return null
 
-        val numbers = mutableMapOf<String, String>()  // last 10 digits -> number to send
-        resolver.query(
-            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            arrayOf(
-                ContactsContract.CommonDataKinds.Phone.NUMBER,
-                ContactsContract.CommonDataKinds.Phone.NORMALIZED_NUMBER,
-            ),
-            "${ContactsContract.CommonDataKinds.Phone.CONTACT_ID} = ?",
-            arrayOf(ids.first().toString()),
-            null,
-        )?.use { c ->
-            while (c.moveToNext()) {
-                val number = c.getString(1)?.takeIf { it.isNotBlank() } ?: c.getString(0) ?: continue
-                val digits = number.filter(Char::isDigit).takeLast(10)
-                if (digits.length >= 6) numbers.putIfAbsent(digits, number)
+        // Every number of every matching contact (duplicates of one person are common).
+        val numbers = mutableListOf<String>()
+        ids.chunked(500).forEach { chunk ->
+            resolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.NUMBER,
+                    ContactsContract.CommonDataKinds.Phone.NORMALIZED_NUMBER,
+                ),
+                "${ContactsContract.CommonDataKinds.Phone.CONTACT_ID} IN (${chunk.joinToString(",") { "?" }})",
+                chunk.map(Long::toString).toTypedArray(),
+                null,
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    numbers += c.getString(1)?.takeIf { it.isNotBlank() } ?: c.getString(0) ?: continue
+                }
             }
         }
-        // Several different numbers: we can't tell which one WhatsApp used.
-        return numbers.values.singleOrNull()
+        // Same number everywhere → that number; different numbers → we can't tell which WhatsApp used.
+        return PhoneNumbers.pick(numbers)
+    }
+
+    /**
+     * Fills in the number for queued (not yet uploaded) WhatsApp calls that were
+     * queued without one, e.g. before contacts access was allowed. Uploaded calls
+     * are never touched or re-sent. Returns how many calls got a number.
+     */
+    fun backfillPhones(context: Context): Int {
+        if (!hasContactsPermission(context)) return 0
+        val found = PhoneNumbers.backfill(WhatsAppStore.queue(context)) { phoneFor(context, it) }
+        if (found.isNotEmpty()) {
+            WhatsAppStore.setPhones(context, found)
+            Log.i(TAG, "Found the number for ${found.size} queued WhatsApp call(s)")
+        }
+        return found.size
     }
 }

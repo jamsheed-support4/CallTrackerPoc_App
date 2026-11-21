@@ -39,6 +39,8 @@ object WhatsAppSync {
         try {
             withContext(Dispatchers.IO) { WhatsAppTracking.flushExpired(context) }
             val waiting = withContext(Dispatchers.IO) { matchRecordings(context) }
+            // Contacts access may have been allowed since these calls were queued.
+            withContext(Dispatchers.IO) { backfillPhones(context) }
             val pending = withContext(Dispatchers.IO) { WhatsAppStore.queue(context) }
             var sent = 0
             for (page in pending.chunked(PAGE)) {
@@ -62,6 +64,14 @@ object WhatsAppSync {
             throw e
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    private fun backfillPhones(context: Context) {
+        try {
+            WhatsAppTracking.backfillPhones(context)
+        } catch (e: Exception) {
+            Log.w(TAG, "Phone number lookup failed: $e")
         }
     }
 

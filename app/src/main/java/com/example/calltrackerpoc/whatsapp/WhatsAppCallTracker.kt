@@ -21,6 +21,8 @@ data class ActiveCall(
      * notification follows (answered); otherwise it becomes missed.
      */
     val ringEndedAt: Long? = null,
+    /** A WhatsApp group call ([contact] is the group name). */
+    val isGroup: Boolean = false,
 )
 
 /** A missed call already recorded, so a re-posted missed notification isn't counted twice. */
@@ -41,6 +43,8 @@ data class CompletedCall(
     val durationSec: Long,
     /** When the call connected (answered calls only), used to match Cube recordings. */
     val connectedAt: Long? = null,
+    /** A WhatsApp group call ([contact] is the group name); sent as `is_group`. */
+    val isGroup: Boolean = false,
 ) {
     val clientKey: String get() = WhatsAppCallTracker.clientKey(pkg, contact, startedAt)
 }
@@ -135,6 +139,8 @@ class WhatsAppCallTracker(
         out: MutableList<CompletedCall>,
     ): TrackerState {
         if (kind == WaCallKind.MISSED) return missedNotification(s0, n, contactOrNull, now, out)
+        // "2 missed voice calls": every call in it is recorded from its own notifications.
+        if (kind == WaCallKind.COMBINED_MISSED) return s0
 
         var s = s0
         // WhatsApp may reuse one notification key for every call. If this key still
@@ -144,23 +150,25 @@ class WhatsAppCallTracker(
         if (owner != null && owner.contact != contact) s = removeKey(s, n.key, now, out)
 
         val pkg = n.packageName
+        val group = WhatsAppCallRules.isGroupCall(n)
         return when (kind) {
             WaCallKind.RINGING -> {
                 s = finishPending(s, pkg, contact, out)  // a new ring: the previous one was missed
                 val live = findLive(s, pkg, contact)
-                if (live != null) s.replace(live, live.copy(keys = live.keys + n.key))
-                else s.copy(active = s.active + ActiveCall(pkg, contact, "incoming", now, null, setOf(n.key)))
+                if (live != null) s.replace(live, live.copy(keys = live.keys + n.key, isGroup = live.isGroup || group))
+                else s.copy(active = s.active + ActiveCall(pkg, contact, "incoming", now, null, setOf(n.key), isGroup = group))
             }
             WaCallKind.OUTGOING -> {
                 s = finishPending(s, pkg, contact, out)
                 val live = findLive(s, pkg, contact)
                 when {
                     live == null ->
-                        s.copy(active = s.active + ActiveCall(pkg, contact, "outgoing", now, null, setOf(n.key)))
+                        s.copy(active = s.active + ActiveCall(pkg, contact, "outgoing", now, null, setOf(n.key), isGroup = group))
                     // An incoming call now showing hang-up only (not ringing) was answered.
-                    live.direction == "incoming" && live.connectedAt == null ->
+                    // A group call is answered only by its ONGOING notification.
+                    live.direction == "incoming" && live.connectedAt == null && !live.isGroup && !group ->
                         s.replace(live, live.copy(connectedAt = now, keys = live.keys + n.key))
-                    else -> s.replace(live, live.copy(keys = live.keys + n.key))
+                    else -> s.replace(live, live.copy(keys = live.keys + n.key, isGroup = live.isGroup || group))
                 }
             }
             WaCallKind.ONGOING -> {
@@ -172,18 +180,19 @@ class WhatsAppCallTracker(
                             connectedAt = call.connectedAt ?: connectTime(n, call.startedAt, now),
                             keys = call.keys + n.key,
                             ringEndedAt = null,
+                            isGroup = call.isGroup || group,
                         ),
                     )
                 } else {
                     // Already connected when first seen (e.g. tracking just switched on).
                     val at = connectTime(n, null, now)
-                    s.copy(active = s.active + ActiveCall(pkg, contact, "unknown", at, at, setOf(n.key)))
+                    s.copy(active = s.active + ActiveCall(pkg, contact, "unknown", at, at, setOf(n.key), isGroup = group))
                 }
             }
             else -> {
                 // OTHER_CALL: keep an existing call's key, nothing else.
                 val live = findLive(s, pkg, contact) ?: return s
-                s.replace(live, live.copy(keys = live.keys + n.key))
+                s.replace(live, live.copy(keys = live.keys + n.key, isGroup = live.isGroup || group))
             }
         }
     }
@@ -207,7 +216,7 @@ class WhatsAppCallTracker(
 
         // A ring that just stopped: this confirms it was missed.
         val pending = findPending(s, pkg, contact)
-        if (pending != null) return completeMissed(s, pending, out, notifWhen = at)
+        if (pending != null) return completeMissed(s, pending, out, notifWhen = at, group = WhatsAppCallRules.isGroupCall(n))
 
         // Re-posted notification, or a missed call already recorded from the ringing one.
         val seen = s.missed.any {
@@ -218,7 +227,7 @@ class WhatsAppCallTracker(
         // Still ringing: the ringing notification will produce the record.
         if (findLive(s, pkg, contact)?.let { it.direction == "incoming" && it.connectedAt == null } == true) return s
 
-        out += CompletedCall(pkg, contact, "missed", at, 0)
+        out += CompletedCall(pkg, contact, "missed", at, 0, isGroup = WhatsAppCallRules.isGroupCall(n))
         return s.copy(missed = s.missed + MissedMark(pkg, contact, at, at))
     }
 
@@ -229,13 +238,14 @@ class WhatsAppCallTracker(
         return when {
             call.connectedAt != null -> {
                 out += CompletedCall(call.pkg, call.contact, call.direction, call.startedAt,
-                    ((now - call.connectedAt) / 1000).coerceAtLeast(0), connectedAt = call.connectedAt)
+                    ((now - call.connectedAt) / 1000).coerceAtLeast(0), connectedAt = call.connectedAt,
+                    isGroup = call.isGroup)
                 s.without(call)
             }
             call.direction == "incoming" -> s.replace(call, call.copy(keys = emptySet(), ringEndedAt = now))
             else -> {
                 // Outgoing never answered.
-                out += CompletedCall(call.pkg, call.contact, call.direction, call.startedAt, 0)
+                out += CompletedCall(call.pkg, call.contact, call.direction, call.startedAt, 0, isGroup = call.isGroup)
                 s.without(call)
             }
         }
@@ -256,8 +266,14 @@ class WhatsAppCallTracker(
         return completeMissed(s, pending, out, notifWhen = null)
     }
 
-    private fun completeMissed(s: TrackerState, call: ActiveCall, out: MutableList<CompletedCall>, notifWhen: Long?): TrackerState {
-        out += CompletedCall(call.pkg, call.contact, "missed", call.startedAt, 0)
+    private fun completeMissed(
+        s: TrackerState,
+        call: ActiveCall,
+        out: MutableList<CompletedCall>,
+        notifWhen: Long?,
+        group: Boolean = false,
+    ): TrackerState {
+        out += CompletedCall(call.pkg, call.contact, "missed", call.startedAt, 0, isGroup = call.isGroup || group)
         return s.without(call).let {
             it.copy(missed = it.missed + MissedMark(call.pkg, call.contact, call.startedAt, notifWhen))
         }

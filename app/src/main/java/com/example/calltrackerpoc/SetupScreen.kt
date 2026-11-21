@@ -49,6 +49,7 @@ import android.os.Build
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.material3.Switch
+import androidx.core.app.ActivityCompat
 import com.example.calltrackerpoc.whatsapp.WhatsAppDebugActivity
 import com.example.calltrackerpoc.whatsapp.WhatsAppRecordings
 import com.example.calltrackerpoc.whatsapp.WhatsAppTracking
@@ -66,8 +67,10 @@ data class SetupStatus(
     /** "Track WhatsApp calls" switch. */
     val whatsappTracking: Boolean = false,
     val notificationAccess: Boolean = false,
-    /** Optional: only adds phone numbers to WhatsApp calls. Not part of [allGood]. */
+    /** Recommended: adds phone numbers to WhatsApp calls. Can be skipped; not part of [allGood]. */
     val contacts: Boolean = false,
+    /** The agent tapped "Skip" on the contacts step. */
+    val contactsSkipped: Boolean = false,
     /** "Record WhatsApp calls (Cube ACR)" switch. Optional, not part of [allGood]. */
     val waRecording: Boolean = false,
     /** Cube's folder used for WhatsApp recordings (picked, else automatic), if any. */
@@ -110,6 +113,7 @@ suspend fun checkSetupStatus(context: Context): SetupStatus {
         whatsappTracking = WhatsAppTracking.isEnabled(context),
         notificationAccess = WhatsAppTracking.hasNotificationAccess(context),
         contacts = WhatsAppTracking.hasContactsPermission(context),
+        contactsSkipped = WhatsAppTracking.isContactsSkipped(context),
         waRecording = WhatsAppRecordings.isEnabled(context),
         cubeFolder = cubeFolder,
         cubeFolderCustomPath = WhatsAppRecordings.customFolderPath(context),
@@ -145,15 +149,35 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
     var status by remember { mutableStateOf<SetupStatus?>(null) }
     var recheck by remember { mutableIntStateOf(0) }
 
+    val scope = rememberCoroutineScope()
+
+    // Denied with "don't ask again": the system dialog no longer shows, only App info helps.
+    var contactsBlocked by remember { mutableStateOf(false) }
+    val contactsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val activity = context as? android.app.Activity
+        contactsBlocked = !granted && activity != null &&
+            !ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.READ_CONTACTS)
+        if (granted) WhatsAppTracking.setContactsSkipped(context, false)
+        recheck++
+        // Tell the server right away (contacts_permission); best effort.
+        scope.launch { ApiClient.heartbeat(context) }
+    }
+
+    // Contacts is the next step after the call log: asked right away (once), unless skipped.
     val callLogLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { recheck++ }
+    ) { granted ->
+        recheck++
+        if (granted && !WhatsAppTracking.hasContactsPermission(context) &&
+            !WhatsAppTracking.isContactsSkipped(context) && WhatsAppTracking.takeContactsAutoAsk(context)
+        ) {
+            contactsLauncher.launch(Manifest.permission.READ_CONTACTS)
+        }
+    }
 
     val legacyStorageLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { recheck++ }
-
-    val contactsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { recheck++ }
 
@@ -162,7 +186,6 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
 
     // Result of the last manual folder pick: confirmation, warning, or why it was refused.
     var folderMessage by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
 
     // System folder picker. Only the path is kept: scanning stays File-based, so a
     // folder that doesn't map onto primary storage is refused and nothing is saved.
@@ -211,7 +234,12 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
     LaunchedEffect(resumeTick, recheck) {
         // Access may have just been granted, or the system dropped the listener.
         WhatsAppTracking.ensureListenerBound(context)
-        status = checkSetupStatus(context)
+        val s = checkSetupStatus(context)
+        status = s
+        // Phones set up before contacts was a step: ask once when Setup opens.
+        if (s.callLog && !s.contacts && !s.contactsSkipped && WhatsAppTracking.takeContactsAutoAsk(context)) {
+            contactsLauncher.launch(Manifest.permission.READ_CONTACTS)
+        }
     }
 
     Scaffold { padding ->
@@ -239,6 +267,40 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
                     actionLabel = "Allow call log access",
                     onAction = { callLogLauncher.launch(Manifest.permission.READ_CALL_LOG) },
                 )
+                SetupRow(
+                    ok = s.contacts,
+                    optional = true,
+                    label = "Contacts access (recommended)",
+                    note = when {
+                        s.contacts -> "Shows the customer's number on WhatsApp calls."
+                        s.contactsSkipped -> "Skipped. WhatsApp calls with saved contacts will show \"No number\". " +
+                            "You can allow it any time."
+                        else -> "Shows the customer's number on WhatsApp calls. Without it, WhatsApp calls " +
+                            "with saved contacts show \"No number\"."
+                    },
+                    actionLabel = "Allow contacts access",
+                    onAction = { contactsLauncher.launch(Manifest.permission.READ_CONTACTS) },
+                ) {
+                    if (!s.contacts) {
+                        if (contactsBlocked) {
+                            Text(
+                                "If no dialog appears: open App info → Permissions → Contacts → Allow.",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (contactsBlocked) {
+                                OutlinedButton(onClick = { WhatsAppTracking.openAppInfo(context) }) { Text("Open app info") }
+                            }
+                            if (!s.contactsSkipped) {
+                                OutlinedButton(onClick = {
+                                    WhatsAppTracking.setContactsSkipped(context, true)
+                                    recheck++
+                                }) { Text("Skip") }
+                            }
+                        }
+                    }
+                }
                 SetupRow(
                     ok = s.files,
                     label = "File access (for recordings)",
@@ -312,7 +374,6 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
                     },
                     onAllowAccess = { WhatsAppTracking.openNotificationAccessSettings(context) },
                     onOpenAppInfo = { WhatsAppTracking.openAppInfo(context) },
-                    onAllowContacts = { contactsLauncher.launch(Manifest.permission.READ_CONTACTS) },
                     onRecordingToggle = { on ->
                         WhatsAppRecordings.setEnabled(context, on)
                         recheck++
@@ -375,14 +436,13 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
 
 private val OkGreen = Color(0xFF2E7D32)
 
-/** "Track WhatsApp calls" switch, notification access, and the optional contacts permission. */
+/** "Track WhatsApp calls" switch, notification access, and Cube ACR recording. */
 @Composable
 private fun WhatsAppCallsCard(
     s: SetupStatus,
     onToggle: (Boolean) -> Unit,
     onAllowAccess: () -> Unit,
     onOpenAppInfo: () -> Unit,
-    onAllowContacts: () -> Unit,
     onRecordingToggle: (Boolean) -> Unit,
     cubeFolderMessage: String?,
     onChangeCubeFolder: () -> Unit,
@@ -417,14 +477,6 @@ private fun WhatsAppCallsCard(
                         )
                         OutlinedButton(onClick = onOpenAppInfo) { Text("Open app info") }
                     }
-                }
-                StatusLine(ok = s.contacts, label = "Contacts access (optional)", optional = true)
-                if (!s.contacts) {
-                    Text(
-                        "Adds the phone number to WhatsApp calls with saved contacts. Without it, only the name is sent.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    OutlinedButton(onClick = onAllowContacts) { Text("Allow contacts access") }
                 }
             }
             if (s.notificationsSuspect) {
@@ -527,16 +579,22 @@ private fun SetupRow(
     note: String? = null,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
+    /** Recommended, not required: "–" instead of a red ✗ while not done. */
+    optional: Boolean = false,
     content: (@Composable () -> Unit)? = null,
 ) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (ok) "✓" else "✗",
+                    if (ok) "✓" else if (optional) "–" else "✗",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
-                    color = if (ok) OkGreen else MaterialTheme.colorScheme.error,
+                    color = when {
+                        ok -> OkGreen
+                        optional -> MaterialTheme.colorScheme.onSurfaceVariant
+                        else -> MaterialTheme.colorScheme.error
+                    },
                 )
                 Spacer(Modifier.width(12.dp))
                 Text(label, fontWeight = FontWeight.SemiBold)

@@ -23,10 +23,19 @@ class CubeMatcherTest {
             "%04d%02d%02d-%02d%02d%02d".format(it.year, it.monthValue, it.dayOfMonth, it.hour, it.minute, it.second)
         }
 
-    /** A Cube WhatsApp file whose timestamp is [startSec] and which was last written at [endSec]. */
-    private fun cube(contact: String, startSec: Long, endSec: Long, prefix: String = "whatsapp"): CubeFileSeen {
+    /**
+     * A Cube WhatsApp file whose timestamp is [startSec] and which was last written at [endSec];
+     * its audio is as long as Cube was writing it, unless [audioMs] says otherwise (null = unreadable).
+     */
+    private fun cube(
+        contact: String,
+        startSec: Long,
+        endSec: Long,
+        prefix: String = "whatsapp",
+        audioMs: Long? = (endSec - startSec) * 1000,
+    ): CubeFileSeen {
         val name = "${prefix}_${stamp(startSec)}_$contact.amr"
-        return CubeFileSeen(name, t(endSec), 1_000, CubeFileParser.parse(name, ist)!!)
+        return CubeFileSeen(name, t(endSec), 1_000, CubeFileParser.parse(name, ist)!!, audioMs)
     }
 
     private fun call(
@@ -295,6 +304,129 @@ class CubeMatcherTest {
             call("A", connectSec = 34, startSec = 30),
         )
         assertEquals(CubeDecision.Attach("A"), plan(listOf(f), calls, nowSec = 200).single().second)
+    }
+
+    // ---------- backend rules (v1.3.3): 15 s before start, 90 s ringing, no empty attach ----------
+
+    @Test fun fileUpTo15sBeforeCallStart_matches() {
+        val c = call("A", connectSec = 20, startSec = 0)
+        val f = cube("ashin Brdgn", startSec = -15, endSec = 60)
+        assertEquals(CubeDecision.Attach("A"), plan(listOf(f), listOf(c), nowSec = 200).single().second)
+        assertEquals("A", CubeMatcher.findCall(f.parsed, listOf(c))?.clientKey)
+    }
+
+    @Test fun fileMoreThan15sBeforeCallStart_doesNotMatch() {
+        val c = call("A", connectSec = 20, startSec = 0)
+        val f = cube("ashin Brdgn", startSec = -16, endSec = 60)
+        assertNull(CubeMatcher.findCall(f.parsed, listOf(c)))
+        assertEquals(CubeDecision.Fallback, plan(listOf(f), listOf(c), nowSec = 60 + 300).single().second)
+    }
+
+    @Test fun fileStillUpToTwoMinutesAfterHangUp_matches() {
+        val c = call("A", connectSec = 0, durationSec = 60)  // hang-up at 60 s
+        assertEquals("A", CubeMatcher.findCall(cube("ashin Brdgn", 180, 200).parsed, listOf(c))?.clientKey)
+        assertNull(CubeMatcher.findCall(cube("ashin Brdgn", 181, 200).parsed, listOf(c)))
+    }
+
+    @Test fun fileDuringRinging_matchesThatCall() {
+        // Cube started at dial; the call connected 30 s later.
+        val c = call("A", connectSec = 30, startSec = 0)
+        val f = cube("ashin Brdgn", startSec = 1, endSec = 90)
+        assertEquals(CubeDecision.Attach("A"), plan(listOf(f), listOf(c), nowSec = 200).single().second)
+    }
+
+    @Test fun realCase_rejectedAttempt3sFile46sBeforeAnsweredCall_notAttached() {
+        // Rejected attempt (Cube 3 s file), then an answered call 46 s later with its own file.
+        val rejected = cube("ashin Brdgn", startSec = 0, endSec = 3)
+        val answeredFile = cube("ashin Brdgn", startSec = 47, endSec = 347)
+        val answered = call("A", connectSec = 50, startSec = 46, durationSec = 297)
+        assertNull(CubeMatcher.findCall(rejected.parsed, listOf(answered)))
+        val result = plan(listOf(rejected, answeredFile), listOf(answered), nowSec = 347 + 300).toMap()
+        assertEquals(CubeDecision.Attach("A"), result[answeredFile])
+        assertNotEquals(CubeDecision.Attach("A"), result[rejected])
+        assertNotEquals(CubeDecision.Fragment("A"), result[rejected])
+        // The rejected attempt was tracked as unanswered: its 3 s file is its ringing.
+        val withAttempt = listOf(answered, call("N", connectSec = null, startSec = 0, durationSec = 0))
+        val r2 = plan(listOf(rejected, answeredFile), withAttempt, nowSec = 347 + 300).toMap()
+        assertEquals(CubeDecision.Unanswered("N"), r2[rejected])
+        assertEquals(CubeDecision.Attach("A"), r2[answeredFile])
+    }
+
+    @Test fun callInProgress_onlyHoldsFilesFromUpTo15sBeforeIt() {
+        val live = listOf(WaCallInProgress("ashin Brdgn", t(100), t(110)))
+        val near = cube("ashin Brdgn", startSec = 85, endSec = 90)
+        val early = cube("ashin Brdgn", startSec = 80, endSec = 82)
+        val result = CubeMatcher.plan(listOf(near, early), emptyList(), emptySet(), t(-3600), t(82 + 300), live).toMap()
+        assertEquals(CubeDecision.WaitForCall, result[near])
+        assertEquals(CubeDecision.Fallback, result[early])
+    }
+
+    @Test fun missedCall_90sFile_isRinging() {
+        val c = call("M", connectSec = null, startSec = 0, direction = "missed", durationSec = 0)
+        val f = cube("ashin Brdgn", startSec = 0, endSec = 90)
+        assertEquals(CubeDecision.Unanswered("M"), plan(listOf(f), listOf(c), nowSec = 3600).single().second)
+    }
+
+    @Test fun missedCall_over90sFile_keptAsCubeOnlyCall() {
+        val c = call("M", connectSec = null, startSec = 0, direction = "missed", durationSec = 0)
+        val f = cube("ashin Brdgn", startSec = 0, endSec = 91)
+        // Not discarded: waits like any unmatched file, then becomes a Cube-only call.
+        assertEquals(CubeDecision.Wait, plan(listOf(f), listOf(c), nowSec = 91 + 60).single().second)
+        assertEquals(
+            CubeDecision.LongOnUnanswered("M"),
+            plan(listOf(f), listOf(c), nowSec = 91 + FALLBACK_AFTER_MS / 1000).single().second,
+        )
+    }
+
+    @Test fun realCase_48MinuteCubeFileOnMissedCall_notThrownAway() {
+        // Cube got stuck recording after a missed call: 48-minute file.
+        val c = call("M", connectSec = null, startSec = 0, direction = "missed", durationSec = 0)
+        val f = cube("ashin Brdgn", startSec = 2, endSec = 2 + 48 * 60)
+        val d = plan(listOf(f), listOf(c), nowSec = 2 + 48 * 60 + 600).single().second
+        assertEquals(CubeDecision.LongOnUnanswered("M"), d)
+    }
+
+    @Test fun unansweredCall_lengthFromWriteTimeWhenUnreadable() {
+        val c = call("N", connectSec = null, startSec = 0, direction = "outgoing", durationSec = 0)
+        val short = cube("ashin Brdgn", startSec = 1, endSec = 20, audioMs = null)
+        assertEquals(CubeDecision.Unanswered("N"), plan(listOf(short), listOf(c), nowSec = 3600).single().second)
+        val long = cube("ashin Brdgn", startSec = 1, endSec = 400, audioMs = null)
+        assertEquals(CubeDecision.LongOnUnanswered("N"), plan(listOf(long), listOf(c), nowSec = 3600).single().second)
+    }
+
+    @Test fun emptyFile_neverAttached() {
+        val c = call("A", connectSec = 0)
+        for (audio in listOf(0L, null)) {
+            val f = cube("ashin Brdgn", startSec = 2, endSec = 62, audioMs = audio)
+            assertEquals("audio=$audio", CubeDecision.Empty("A"), plan(listOf(f), listOf(c), nowSec = 200).single().second)
+        }
+    }
+
+    @Test fun severalFiles_attachLongestWithAudio_neverTheEmptyOne() {
+        val c = call("A", connectSec = 0, durationSec = 600)
+        // The unreadable one was written longest, but has no readable audio.
+        val unreadable = cube("ashin Brdgn", startSec = 1, endSec = 590, audioMs = null)
+        val zero = cube("ashin Brdgn", startSec = 3, endSec = 4, audioMs = 0)
+        val short = cube("ashin Brdgn", startSec = 5, endSec = 30, audioMs = 25_000)
+        val long = cube("ashin Brdgn", startSec = 300, endSec = 500, audioMs = 200_000)
+        val result = plan(listOf(unreadable, zero, short, long), listOf(c), nowSec = 900).toMap()
+        assertEquals(
+            mapOf(
+                long to CubeDecision.Attach("A"),
+                short to CubeDecision.Fragment("A"),
+                unreadable to CubeDecision.Empty("A"),
+                zero to CubeDecision.Empty("A"),
+            ),
+            result,
+        )
+    }
+
+    @Test fun onlyEmptyFiles_nothingAttachedNoFallback() {
+        val c = call("A", connectSec = 0)
+        val a = cube("ashin Brdgn", startSec = 2, endSec = 3, audioMs = 0)
+        val b = cube("ashin Brdgn", startSec = 10, endSec = 62, audioMs = null)
+        val result = plan(listOf(a, b), listOf(c), nowSec = 3600).toMap()
+        assertEquals(mapOf(a to CubeDecision.Empty("A"), b to CubeDecision.Empty("A")), result)
     }
 
     @Test fun alreadyProcessedFile_skipped() {
