@@ -89,4 +89,22 @@ class PhoneRecordingFilterTest {
         assertNull(RecordingFinder.match(call, RecordingFinder.phoneCallFiles(listOf(cp), root, false)))
         assertEquals(cp, RecordingFinder.match(call, RecordingFinder.phoneCallFiles(listOf(cp), root, true)))
     }
+
+    // --- regression: the WhatsApp privacy rules (answered-only, stuck Cube, withheld) never touch phone calls ---
+
+    @Test fun phoneRecordings_unaffectedByWhatsAppUploadRules() {
+        val end = callStart + 60_000
+        // Written long after the call ended (would be "stuck" on the WhatsApp side): phone matching is unchanged.
+        val cp = file(cubePhone, callStart + 61_000)
+        val dial = file(dialer, end + 90_000)
+        val wa = file(cubeWa, end + 60_000)
+        val root = tmp.root.absolutePath
+        assertEquals(cp, RecordingFinder.match(call, RecordingFinder.phoneCallFiles(listOf(cp, wa), root, true)))
+        assertEquals(dial, RecordingFinder.match(call, RecordingFinder.phoneCallFiles(listOf(dial, wa), root, false)))
+
+        // And the WhatsApp side never picks up phone_ files at all.
+        val folder = cp.parentFile!!
+        val waNames = com.example.calltrackerpoc.whatsapp.WhatsAppRecordings.whatsappFiles(folder).map { it.first.name }
+        assertEquals(listOf(wa.name), waNames)
+    }
 }

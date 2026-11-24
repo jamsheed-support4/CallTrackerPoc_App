@@ -48,9 +48,19 @@ data class CubeFileSeen(
     val hasAudio: Boolean get() = (durationMs ?: 0) > 0
 }
 
+/**
+ * How a not-yet-handled Cube file's size was seen to change across sync runs
+ * (stored in cube.json). [changedAt]: when its size was last seen to change;
+ * null = never seen changing. [noted]: "Cube still recording" already logged.
+ */
+data class CubeGrowth(val size: Long, val changedAt: Long? = null, val noted: Boolean = false)
+
 sealed interface CubeDecision {
-    /** Upload the file to this WhatsApp call. */
-    data class Attach(val clientKey: String) : CubeDecision
+    /**
+     * Upload the file to this answered WhatsApp call. [stuck]: Cube was still
+     * writing it [CubeMatcher.STUCK_AFTER_MS] after the call ended.
+     */
+    data class Attach(val clientKey: String, val stuck: Boolean = false) : CubeDecision
     /**
      * Another (longer) file of this call is attached, or will be: handled, never
      * uploaded, never a Cube-only call.
@@ -72,7 +82,13 @@ sealed interface CubeDecision {
      * handled, never uploaded, never a Cube-only call.
      */
     data class Empty(val clientKey: String) : CubeDecision
-    /** No notification call matched in time: create a Cube-only call for it. */
+    /**
+     * Matched this answered call, but Cube is still writing it
+     * [CubeMatcher.STUCK_AFTER_MS] after the call ended: wait until it stops
+     * growing, at most until [CubeMatcher.MAX_STUCK_MS] after the call ended.
+     */
+    data class StillRecording(val clientKey: String) : CubeDecision
+    /** No notification call matched in time: create a Cube-only call for it (metadata only, no audio). */
     data object Fallback : CubeDecision
     /** No match yet; the notification call may still arrive. */
     data object Wait : CubeDecision
@@ -103,6 +119,12 @@ object CubeMatcher {
     const val MAX_RINGING_MS = 90_000L
     /** A file modified more recently than this may still be written. */
     const val SETTLE_MS = 30_000L
+    /** Still growing this long after its call ended: Cube is stuck recording. */
+    const val STUCK_AFTER_MS = 2 * 60_000L
+    /** A stuck file counts as finished once its size hasn't changed for this long. */
+    const val STABLE_MS = 60_000L
+    /** ...or at the latest this long after its call ended: uploaded anyway (the server trims). */
+    const val MAX_STUCK_MS = 30 * 60_000L
     /** Unmatched this long after the file was last written: the notification call isn't coming. */
     const val FALLBACK_AFTER_MS = 5 * 60_000L
     /** Files older than this are never looked at (matches the 7-day call history). */
@@ -126,12 +148,17 @@ object CubeMatcher {
      * - No answered call, but a missed or unanswered (0 s) call with that contact
      *   at that time → [CubeDecision.Unanswered] (Cube recorded the ringing) when at most
      *   [MAX_RINGING_MS] long; longer → [CubeDecision.Wait], then
-     *   [CubeDecision.LongOnUnanswered] after [FALLBACK_AFTER_MS] (uploaded as a Cube-only call).
+     *   [CubeDecision.LongOnUnanswered] after [FALLBACK_AFTER_MS] (a Cube-only call, no audio).
      * - No call at all → [CubeDecision.Wait], then [CubeDecision.Fallback] after [FALLBACK_AFTER_MS].
+     * - Stuck Cube: a file of an answered call still changing [STUCK_AFTER_MS] after the
+     *   call ended is [CubeDecision.StillRecording] until its size hasn't changed for
+     *   [STABLE_MS]; from [MAX_STUCK_MS] after the call ended it's used even if still
+     *   growing (and even when its length can't be read). Its Attach is then marked stuck.
      *
      * Skipped entirely (not returned): files of other apps, files already in
      * [processed], files from before [since] (recording switched on / agent
-     * changed) or older than [MAX_AGE_MS], and files still being written.
+     * changed) or older than [MAX_AGE_MS], and files still being written (other
+     * than [CubeDecision.StillRecording]). [growth]: size changes seen on earlier runs ([observe]).
      */
     fun plan(
         files: List<CubeFileSeen>,
@@ -140,15 +167,37 @@ object CubeMatcher {
         since: Long,
         now: Long,
         inProgress: List<WaCallInProgress> = emptyList(),
+        growth: Map<String, CubeGrowth> = emptyMap(),
     ): List<Pair<CubeFileSeen, CubeDecision>> {
-        val fresh = files.filter {
-            isWhatsApp(it.parsed.app) && it.name !in processed &&
-                it.parsed.startedAt >= since && it.parsed.startedAt >= now - MAX_AGE_MS
-        }
-        val writing = fresh.filter { now - it.lastModified < SETTLE_MS }
-        val ready = fresh.filter { it.size > 0 && now - it.lastModified >= SETTLE_MS }.sortedBy { it.parsed.startedAt }
+        val fresh = files.filter { isFresh(it, processed, since, now) }.sortedBy { it.parsed.startedAt }
+        fun lastChange(f: CubeFileSeen) = maxOf(f.lastModified, growth[f.name]?.changedAt ?: Long.MIN_VALUE)
 
         val decisions = mutableMapOf<String, CubeDecision>()
+        val ready = mutableListOf<CubeFileSeen>()
+        val writing = mutableListOf<CubeFileSeen>()
+        val stuck = mutableSetOf<String>()
+        val forced = mutableSetOf<String>()
+        for (f in fresh) {
+            val stuckOn = findCall(f.parsed, calls)?.takeIf { lastChange(f) > it.endedAt + STUCK_AFTER_MS }
+            val settled = when {
+                stuckOn != null && now >= stuckOn.endedAt + MAX_STUCK_MS -> { forced += f.name; true }
+                stuckOn != null -> now - lastChange(f) >= STABLE_MS
+                else -> now - lastChange(f) >= SETTLE_MS
+            }
+            when {
+                !settled -> {
+                    writing += f
+                    if (stuckOn != null && !duringCallInProgress(f.parsed, inProgress, now)) {
+                        decisions[f.name] = CubeDecision.StillRecording(stuckOn.clientKey)
+                    }
+                }
+                f.size > 0 -> {
+                    if (stuckOn != null) stuck += f.name
+                    ready += f
+                }
+            }
+        }
+
         val byCall = linkedMapOf<String, MutableList<CubeFileSeen>>()
         for (f in ready) {
             if (duringCallInProgress(f.parsed, inProgress, now)) {
@@ -176,18 +225,44 @@ object CubeMatcher {
                 group.forEach { decisions[it.name] = CubeDecision.Wait }
                 continue
             }
-            val longest = group.filter { it.hasAudio }
+            // A stuck file used at the 30-minute limit may still be written: its length can't be read yet.
+            val longest = group.filter { it.hasAudio || it.name in forced }
                 .maxWithOrNull(compareBy<CubeFileSeen> { it.audioMs }.thenBy { it.size })
             group.forEach {
                 decisions[it.name] = when {
-                    it === longest -> CubeDecision.Attach(key)
-                    !it.hasAudio -> CubeDecision.Empty(key)
+                    it === longest -> CubeDecision.Attach(key, stuck = it.name in stuck)
+                    !it.hasAudio && it.name !in forced -> CubeDecision.Empty(key)
                     else -> CubeDecision.Fragment(key)
                 }
             }
         }
-        return ready.map { it to decisions.getValue(it.name) }
+        return fresh.mapNotNull { f -> decisions[f.name]?.let { f to it } }
     }
+
+    private fun isFresh(f: CubeFileSeen, processed: Set<String>, since: Long, now: Long) =
+        isWhatsApp(f.parsed.app) && f.name !in processed &&
+            f.parsed.startedAt >= since && f.parsed.startedAt >= now - MAX_AGE_MS
+
+    /**
+     * Size observations for the files [plan] looks at, updated with this run's sizes:
+     * a size different from last run's records [now] as its last change. Files no
+     * longer there or already handled are dropped.
+     */
+    fun observe(
+        files: List<CubeFileSeen>,
+        previous: Map<String, CubeGrowth>,
+        processed: Set<String>,
+        since: Long,
+        now: Long,
+    ): Map<String, CubeGrowth> =
+        files.filter { isFresh(it, processed, since, now) }.associate { f ->
+            val p = previous[f.name]
+            f.name to when {
+                p == null -> CubeGrowth(f.size)
+                p.size != f.size -> p.copy(size = f.size, changedAt = now)
+                else -> p
+            }
+        }
 
     /**
      * The answered notification call this recording belongs to: same contact, and
@@ -241,7 +316,7 @@ object CubeMatcher {
     fun isWhatsApp(app: CubeApp) = app == CubeApp.WHATSAPP || app == CubeApp.WHATSAPP_BUSINESS
 
     /** Missed and never-answered calls have no recording. */
-    private fun isAnswered(c: WaCallCandidate) = c.direction != "missed" && c.durationSec > 0
+    fun isAnswered(c: WaCallCandidate) = c.direction != "missed" && c.durationSec > 0
 
     private fun sameContact(file: CubeFile, contact: String, phone: String?): Boolean {
         file.contactName?.let { name -> if (sameName(name, contact)) return true }
@@ -281,4 +356,58 @@ object CubeMatcher {
     /** [fallbacks]: when each fallback was made, and whether tracking + access were on then. */
     fun notificationsSuspect(fallbacks: List<Pair<Long, Boolean>>, now: Long): Boolean =
         fallbacks.count { (at, counted) -> counted && now - at in 0..SUSPECT_WINDOW_MS } >= SUSPECT_FALLBACKS
+}
+
+/** What the upload loop does with one handled Cube file. */
+sealed interface CubeUpload {
+    /** Send the audio. */
+    data object Upload : CubeUpload
+    /** Not now, maybe later (call still queued, or tracking off / no notification access). */
+    data class Hold(val reason: String) : CubeUpload
+    /** Never sent: the server would withhold it (no answered notification call). */
+    data class Withhold(val reason: String) : CubeUpload
+    /** Never sent: file gone, server doesn't want it, or retried too long. */
+    data class Drop(val reason: String) : CubeUpload
+    /** Not waiting to upload (already uploaded, fragment, ringing, ...): nothing to do. */
+    data object Skip : CubeUpload
+}
+
+/**
+ * Whether a handled Cube WhatsApp file's audio may be sent. Only a file matched to
+ * an ANSWERED notification call (duration > 0) is ever uploaded, only while
+ * WhatsApp tracking is on with notification access, and only once: nothing but
+ * [WhatsAppStore.RECORDING_PENDING] is sent, and a 2xx makes it uploaded.
+ * Pure Kotlin, so every rule is unit-tested.
+ */
+object CubeUploadPolicy {
+
+    /** A matched file that still hasn't uploaded after this long is given up. */
+    const val MAX_RETRY_MS = 7L * 24 * 60 * 60 * 1000
+
+    fun decide(
+        state: String,
+        firstSeen: Long,
+        /** The record's call from the local history / queue; null = no longer known here. */
+        call: WaCallCandidate?,
+        trackingOn: Boolean,
+        notificationAccess: Boolean,
+        /** The call is still in the queue (not on the server yet). */
+        callQueued: Boolean,
+        /** need_recording_keys for the call; null = the server didn't say. */
+        serverWants: Boolean?,
+        fileExists: Boolean,
+        now: Long,
+    ): CubeUpload = when {
+        state != WhatsAppStore.RECORDING_PENDING -> CubeUpload.Skip
+        now - firstSeen > MAX_RETRY_MS -> CubeUpload.Drop("not uploaded within 7 days")
+        call == null -> CubeUpload.Withhold("call no longer known, can't confirm it was answered")
+        call.cubeOnly -> CubeUpload.Withhold("Cube-only call (no notification call)")
+        !CubeMatcher.isAnswered(call) -> CubeUpload.Withhold("call was missed / unanswered")
+        !trackingOn -> CubeUpload.Hold("WhatsApp tracking is off")
+        !notificationAccess -> CubeUpload.Hold("no notification access")
+        callQueued -> CubeUpload.Hold("call not on the server yet")
+        serverWants == false -> CubeUpload.Drop("server doesn't want a recording")
+        !fileExists -> CubeUpload.Drop("file is gone")
+        else -> CubeUpload.Upload
+    }
 }

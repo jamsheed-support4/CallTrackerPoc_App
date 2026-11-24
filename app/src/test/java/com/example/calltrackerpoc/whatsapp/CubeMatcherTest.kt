@@ -55,7 +55,9 @@ class CubeMatcherTest {
         nowSec: Long,
         processed: Set<String> = emptySet(),
         sinceSec: Long = -3600,
-    ) = CubeMatcher.plan(files, calls, processed, t(sinceSec), t(nowSec))
+        growth: Map<String, CubeGrowth> = emptyMap(),
+        inProgress: List<WaCallInProgress> = emptyList(),
+    ) = CubeMatcher.plan(files, calls, processed, t(sinceSec), t(nowSec), inProgress, growth)
 
     @Test fun exactMatch_attaches() {
         val f = cube("ashin Brdgn", startSec = 2, endSec = 62)
@@ -457,6 +459,97 @@ class CubeMatcherTest {
         assertEquals(CubeDecision.Attach("A"), plan(listOf(f), listOf(byTitle), nowSec = 100).single().second)
         val byPhone = call("B", contact = "Ashin", phone = "+918943379345", connectSec = 0)
         assertEquals(CubeDecision.Attach("B"), plan(listOf(f), listOf(byPhone), nowSec = 100).single().second)
+    }
+
+    // --- stuck Cube: still recording after the call ended (call A: connect 0, 60 s → ended at 60) ---
+
+    @Test fun stuck_stillGrowingTwoMinutesAfterCallEnded_stillRecording() {
+        val c = call("A", connectSec = 0, durationSec = 60)
+        val f = cube("ashin Brdgn", startSec = 2, endSec = 60 + 121)
+        assertEquals(listOf(f to CubeDecision.StillRecording("A")), plan(listOf(f), listOf(c), nowSec = 60 + 125))
+    }
+
+    @Test fun stuck_lastWrittenWithinTwoMinutesOfEnd_normalSettleRule() {
+        val c = call("A", connectSec = 0, durationSec = 60)
+        val f = cube("ashin Brdgn", startSec = 2, endSec = 60 + 110)
+        // Still being written, not stuck: nothing decided yet (unchanged behaviour).
+        assertTrue(plan(listOf(f), listOf(c), nowSec = 60 + 115).isEmpty())
+        // Usual 30 s settle, no stuck mark.
+        assertEquals(CubeDecision.Attach("A"), plan(listOf(f), listOf(c), nowSec = 60 + 110 + 30).single().second)
+    }
+
+    @Test fun stuck_attachedOnceNoSizeChangeFor60s() {
+        val c = call("A", connectSec = 0, durationSec = 60)
+        val f = cube("ashin Brdgn", startSec = 2, endSec = 300)
+        assertEquals(CubeDecision.StillRecording("A"), plan(listOf(f), listOf(c), nowSec = 300 + 59).single().second)
+        assertEquals(CubeDecision.Attach("A", stuck = true), plan(listOf(f), listOf(c), nowSec = 300 + 60).single().second)
+    }
+
+    @Test fun stuck_sizeChangeSeenAcrossRuns_countsAsGrowing() {
+        val c = call("A", connectSec = 0, durationSec = 60)
+        // mtime looks old, but the size changed at 400 (seen by an earlier run).
+        val f = cube("ashin Brdgn", startSec = 2, endSec = 90)
+        val growth = mapOf(f.name to CubeGrowth(size = 1_000, changedAt = t(400)))
+        assertEquals(CubeDecision.StillRecording("A"), plan(listOf(f), listOf(c), nowSec = 430, growth = growth).single().second)
+        assertEquals(CubeDecision.Attach("A", stuck = true), plan(listOf(f), listOf(c), nowSec = 460, growth = growth).single().second)
+    }
+
+    @Test fun stuck_30MinutesAfterCallEnded_attachedEvenIfStillGrowingAndUnreadable() {
+        val c = call("A", connectSec = 0, durationSec = 60)
+        val limit = 60 + CubeMatcher.MAX_STUCK_MS / 1000
+        val growing = cube("ashin Brdgn", startSec = 2, endSec = limit - 1, audioMs = null)
+        assertEquals(CubeDecision.StillRecording("A"), plan(listOf(growing), listOf(c), nowSec = limit - 1).single().second)
+        assertEquals(CubeDecision.Attach("A", stuck = true), plan(listOf(growing), listOf(c), nowSec = limit).single().second)
+    }
+
+    @Test fun stuck_fileStuckFromBeforeThisVersion_attachedAtTheLimitNotWaitingForever() {
+        // No size history (older app version), call ended 3 h ago, Cube still writing it.
+        val c = call("A", connectSec = 0, durationSec = 60)
+        val now = 60 + 3 * 3600L
+        val f = cube("ashin Brdgn", startSec = 2, endSec = now - 5, audioMs = null)
+        assertEquals(CubeDecision.Attach("A", stuck = true), plan(listOf(f), listOf(c), nowSec = now).single().second)
+    }
+
+    @Test fun stuck_otherFilesOfTheCallWaitForIt() {
+        val c = call("A", connectSec = 0, durationSec = 60)
+        val done = cube("ashin Brdgn", startSec = 2, endSec = 30)
+        val stuck = cube("ashin Brdgn", startSec = 31, endSec = 400)
+        val waiting = plan(listOf(done, stuck), listOf(c), nowSec = 410).toMap()
+        assertEquals(mapOf(done to CubeDecision.Wait, stuck to CubeDecision.StillRecording("A")), waiting)
+        val settled = plan(listOf(done, stuck), listOf(c), nowSec = 460).toMap()
+        assertEquals(mapOf(done to CubeDecision.Fragment("A"), stuck to CubeDecision.Attach("A", stuck = true)), settled)
+    }
+
+    @Test fun stuck_onlyForAnsweredCalls() {
+        // Missed call: never StillRecording; the long file becomes a Cube-only call (no audio).
+        val c = call("M", connectSec = null, startSec = 0, direction = "missed", durationSec = 0)
+        val f = cube("ashin Brdgn", startSec = 2, endSec = 1000)
+        assertTrue(plan(listOf(f), listOf(c), nowSec = 1005).isEmpty())
+        assertEquals(CubeDecision.LongOnUnanswered("M"), plan(listOf(f), listOf(c), nowSec = 1000 + 300).single().second)
+    }
+
+    @Test fun observe_tracksSizeChanges() {
+        val f = cube("ashin Brdgn", startSec = 2, endSec = 62)
+        val first = CubeMatcher.observe(listOf(f), emptyMap(), emptySet(), t(-3600), t(100))
+        assertEquals(mapOf(f.name to CubeGrowth(1_000)), first)
+        // Same size: unchanged.
+        assertEquals(first, CubeMatcher.observe(listOf(f), first, emptySet(), t(-3600), t(160)))
+        // Grew: change time recorded, "noted" kept.
+        val grown = CubeMatcher.observe(listOf(f.copy(size = 2_000)), mapOf(f.name to CubeGrowth(1_000, noted = true)), emptySet(), t(-3600), t(220))
+        assertEquals(mapOf(f.name to CubeGrowth(2_000, changedAt = t(220), noted = true)), grown)
+        // Handled, or a phone_ file: not tracked.
+        assertTrue(CubeMatcher.observe(listOf(f), first, setOf(f.name), t(-3600), t(220)).isEmpty())
+        val phone = cube("918943379345", startSec = 2, endSec = 62, prefix = "phone")
+        assertTrue(CubeMatcher.observe(listOf(phone), emptyMap(), emptySet(), t(-3600), t(100)).isEmpty())
+    }
+
+    @Test fun handledFile_neverPlannedAgain_evenIfItChanges() {
+        // Rule: a file already uploaded (or otherwise handled) is never decided — so never uploaded — again.
+        val c = call("A", connectSec = 0, durationSec = 60)
+        val f = cube("ashin Brdgn", startSec = 2, endSec = 62)
+        assertEquals(CubeDecision.Attach("A"), plan(listOf(f), listOf(c), nowSec = 100).single().second)
+        val later = f.copy(size = 5_000, lastModified = t(500))
+        assertTrue(plan(listOf(later), listOf(c), nowSec = 3600, processed = setOf(f.name)).isEmpty())
     }
 
     @Test fun fallbackKey_isStable() {

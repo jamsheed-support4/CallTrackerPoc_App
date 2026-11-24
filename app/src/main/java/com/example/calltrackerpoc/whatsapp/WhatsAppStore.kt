@@ -137,6 +137,11 @@ object WhatsAppStore {
     const val RECORDING_UNANSWERED = "unanswered"
     /** Matched an answered call but has no audio (0 s / unreadable length): never uploaded. */
     const val RECORDING_EMPTY = "empty"
+    /**
+     * No answered notification call (Cube-only call, or a long file on a missed /
+     * unanswered call): the server wouldn't keep it, so the audio is never sent.
+     */
+    const val RECORDING_WITHHELD = "withheld"
 
     /** One Cube file already handled (keyed by file name), and the call it belongs to. */
     data class CubeRecord(
@@ -154,6 +159,8 @@ object WhatsAppStore {
         /** client_key -> whether the server still wants its recording (from need_recording_keys). */
         val need: Map<String, Boolean> = emptyMap(),
         val fallbacks: List<FallbackMark> = emptyList(),
+        /** Files not handled yet -> how their size changed across runs (stuck-Cube detection). */
+        val growth: Map<String, CubeGrowth> = emptyMap(),
     )
 
     fun cubeState(context: Context): CubeState = synchronized(lock) { readCube(context) }
@@ -167,6 +174,7 @@ object WhatsAppStore {
                 files = next.files.filterValues { now - it.firstSeen <= CUBE_RECORD_MS },
                 need = next.need.filterKeys { it in keys },
                 fallbacks = next.fallbacks.filter { now - it.at <= CUBE_RECORD_MS },
+                growth = next.growth.filterKeys { it !in next.files },
             )
             write(context, CUBE, encodeCube(pruned).toString())
         }
@@ -193,6 +201,12 @@ object WhatsAppStore {
                 fallbacks = o.optJSONArray("fallbacks").objects().map {
                     FallbackMark(it.getLong("at"), it.getBoolean("counted"))
                 },
+                growth = o.optJSONObject("growth")?.let { g ->
+                    g.keys().asSequence().toList().associateWith { name ->
+                        val e = g.getJSONObject(name)
+                        CubeGrowth(e.getLong("size"), e.optLongOrNull("changed_at"), e.optBoolean("noted", false))
+                    }
+                }.orEmpty(),
             )
         } catch (e: Exception) {
             Log.w(TAG, "Corrupt $CUBE, starting empty: $e")
@@ -214,6 +228,15 @@ object WhatsAppStore {
         put("need", JSONObject().apply { s.need.forEach { (k, v) -> put(k, v) } })
         put("fallbacks", JSONArray().apply {
             s.fallbacks.forEach { f -> put(JSONObject().put("at", f.at).put("counted", f.counted)) }
+        })
+        put("growth", JSONObject().apply {
+            s.growth.forEach { (name, g) ->
+                put(name, JSONObject().apply {
+                    put("size", g.size)
+                    g.changedAt?.let { put("changed_at", it) }
+                    if (g.noted) put("noted", true)
+                })
+            }
         })
     }
 

@@ -28,8 +28,6 @@ object WhatsAppRecordings {
     private const val ENABLED = "cube_recording_enabled"
     private const val SINCE = "cube_recording_since"
     private const val FOLDER = "cube_folder"
-    /** A matched file that still hasn't uploaded after this long is given up. */
-    private const val MAX_RETRY_MS = 7L * 24 * 60 * 60 * 1000
 
     /** Known Cube ACR save locations, in the order they're tried (case-insensitive). */
     private val AUTO_FOLDERS = listOf(
@@ -138,7 +136,10 @@ object WhatsAppRecordings {
      * with audio is attached, the rest are recorded as fragments (empty files are
      * never attached). Files of at most 90 s that match a missed or unanswered (0 s)
      * call are Cube's ringing recordings: never uploaded, never Cube-only calls;
-     * longer ones become Cube-only calls (and go in the debug log). Returns true while a file
+     * longer ones become Cube-only calls (and go in the debug log). Cube-only calls sync
+     * their metadata only: their audio is withheld, never uploaded. A file Cube is still
+     * writing 2 min after its call ended goes in the debug log and waits until it stops
+     * growing, at most 30 min after the call ended. Returns true while a file
      * is still waiting for its call (the caller schedules another run soon).
      * Runs under WhatsAppSync's lock; touches the disk.
      */
@@ -174,12 +175,14 @@ object WhatsAppRecordings {
         }
         val inProgress = WhatsAppStore.activeCalls(context).map { WaCallInProgress(it.contact, it.startedAt, it.connectedAt) }
         val since = since(context)
-        val plan = CubeMatcher.plan(found.map { it.second }, calls, state.files.keys, since, now, inProgress)
-        // Just written (the call ended moments ago): look again shortly.
+        val seenFiles = found.map { it.second }
+        val growth = CubeMatcher.observe(seenFiles, state.growth, state.files.keys, since, now).toMutableMap()
+        val plan = CubeMatcher.plan(seenFiles, calls, state.files.keys, since, now, inProgress, growth)
+        // Just written (the call ended moments ago), or its size changed since last run: look again shortly.
         val settling = found.any { (_, s) ->
-            s.name !in state.files && s.parsed.startedAt >= since && now - s.lastModified < CubeMatcher.SETTLE_MS
+            s.name in growth && (now - s.lastModified < CubeMatcher.SETTLE_MS ||
+                growth[s.name]?.changedAt?.let { now - it < CubeMatcher.STABLE_MS } == true)
         }
-        if (plan.isEmpty()) return settling
 
         // Counts toward "notifications may be off" only when the listener should have seen the call.
         val counted = WhatsAppTracking.isEnabled(context) && WhatsAppTracking.hasNotificationAccess(context)
@@ -187,12 +190,27 @@ object WhatsAppRecordings {
         val fallbackCalls = mutableListOf<WhatsAppStore.QueuedCall>()
         val marks = mutableListOf<WhatsAppStore.FallbackMark>()
         var waiting = settling
+        // "Cube still recording after call ended", once per file.
+        fun noteStuck(seen: CubeFileSeen, clientKey: String) {
+            val g = growth[seen.name] ?: CubeGrowth(seen.size)
+            if (g.noted) return
+            growth[seen.name] = g.copy(noted = true)
+            val msg = "Cube still recording after call ended: ${seen.name} (WhatsApp call $clientKey)"
+            Log.w(TAG, msg)
+            WhatsAppDebugLog.note(context, msg, now)
+        }
         for ((seen, decision) in plan) {
             val file = paths.getValue(seen.name)
             when (decision) {
                 is CubeDecision.Attach -> {
+                    if (decision.stuck) noteStuck(seen, decision.clientKey)
                     records[seen.name] = record(decision.clientKey, file, now)
-                    Log.i(TAG, "Cube recording ${seen.name} (${seen.audioMs / 1000}s) -> WhatsApp call ${decision.clientKey}")
+                    Log.i(TAG, "Cube recording ${seen.name} (${seen.audioMs / 1000}s) -> WhatsApp call ${decision.clientKey}" +
+                        if (decision.stuck) " (Cube was stuck recording)" else "")
+                }
+                is CubeDecision.StillRecording -> {
+                    noteStuck(seen, decision.clientKey)
+                    waiting = true
                 }
                 is CubeDecision.Fragment -> {
                     records[seen.name] = WhatsAppStore.CubeRecord(
@@ -214,22 +232,23 @@ object WhatsAppRecordings {
                 }
                 // The call's end queues a sync: no need to poll.
                 CubeDecision.WaitForCall -> Unit
+                // Cube-only call: its metadata syncs, its audio is never sent (the server withholds it).
                 CubeDecision.Fallback -> {
                     val call = fallbackCall(context, seen, file)
                     fallbackCalls += call
-                    records[seen.name] = record(call.clientKey, file, now)
+                    records[seen.name] = withheld(call.clientKey, file, now)
                     marks += WhatsAppStore.FallbackMark(now, counted)
-                    Log.i(TAG, "Cube recording ${seen.name}: no notification call, Cube-only call ${call.clientKey}")
+                    Log.i(TAG, "Cube recording ${seen.name}: no notification call, Cube-only call ${call.clientKey} (audio not uploaded)")
                 }
-                // Too long to be ringing (Cube stuck recording?): kept as a Cube-only call, not
-                // counted toward "notifications may be off" (the notification call did arrive).
+                // Too long to be ringing (Cube stuck recording?): kept as a Cube-only call (metadata only),
+                // not counted toward "notifications may be off" (the notification call did arrive).
                 is CubeDecision.LongOnUnanswered -> {
                     val call = fallbackCall(context, seen, file)
                     fallbackCalls += call
-                    records[seen.name] = record(call.clientKey, file, now)
+                    records[seen.name] = withheld(call.clientKey, file, now)
                     val msg = "Cube recording ${seen.name} (${seen.audioMs / 1000}s) matched unanswered/missed call " +
                         "${decision.clientKey} but is longer than ${CubeMatcher.MAX_RINGING_MS / 1000}s: " +
-                        "uploaded as Cube-only call ${call.clientKey}"
+                        "Cube-only call ${call.clientKey}, audio not uploaded"
                     Log.w(TAG, msg)
                     WhatsAppDebugLog.note(context, msg, now)
                 }
@@ -238,14 +257,20 @@ object WhatsAppRecordings {
         }
         // Calls first: a crash in between reprocesses the file, and the stable key dedupes.
         if (fallbackCalls.isNotEmpty()) WhatsAppStore.enqueue(context, fallbackCalls)
-        if (records.isNotEmpty()) {
-            WhatsAppStore.updateCube(context, now) { it.copy(files = it.files + records, fallbacks = it.fallbacks + marks) }
+        val nextGrowth = growth - records.keys
+        if (records.isNotEmpty() || nextGrowth != state.growth) {
+            WhatsAppStore.updateCube(context, now) {
+                it.copy(files = it.files + records, fallbacks = it.fallbacks + marks, growth = nextGrowth)
+            }
         }
         return waiting
     }
 
     private fun record(clientKey: String, file: File, now: Long) =
         WhatsAppStore.CubeRecord(clientKey, file.absolutePath, WhatsAppStore.RECORDING_PENDING, now)
+
+    private fun withheld(clientKey: String, file: File, now: Long) =
+        WhatsAppStore.CubeRecord(clientKey, file.absolutePath, WhatsAppStore.RECORDING_WITHHELD, now)
 
     private fun fallbackCall(context: Context, seen: CubeFileSeen, file: File): WhatsAppStore.QueuedCall {
         val p = seen.parsed
@@ -285,36 +310,67 @@ object WhatsAppRecordings {
     }
 
     /**
-     * Uploads matched recordings whose call is already on the server. Rules:
-     * the call is still queued → wait; the server said it doesn't want one → dropped;
-     * 4xx → dropped; other failures retry next run, for up to 7 days.
+     * Uploads matched recordings whose call is already on the server, by
+     * [CubeUploadPolicy]: only files of answered notification calls, only while
+     * WhatsApp tracking is on with notification access (otherwise they're held, up
+     * to 7 days); Cube-only / unanswered calls → withheld; the server doesn't want
+     * one, file gone, or 4xx → dropped; other failures retry next run, for up to
+     * 7 days. A 2xx marks it uploaded: it's never sent again. A file Cube is still
+     * writing is sent as a snapshot copy, deleted after the attempt.
      * Returns the number uploaded, or UnauthorizedException (phone disconnected).
      */
     suspend fun uploadPending(context: Context, deviceId: String, now: Long = System.currentTimeMillis()): Result<Int> {
+        val snapshots = File(context.cacheDir, CubeSnapshots.DIR)
+        // Left behind by an upload that never finished (process killed).
+        CubeSnapshots.clear(snapshots).let { if (it > 0) Log.i(TAG, "Removed $it leftover recording snapshot(s)") }
         if (!hasAllFilesAccess(context)) return Result.success(0)  // can't read the files: try later
         val state = WhatsAppStore.cubeState(context)
         val pending = state.files.filterValues { it.state == WhatsAppStore.RECORDING_PENDING }
         if (pending.isEmpty()) return Result.success(0)
         val queued = WhatsAppStore.queue(context).map { it.clientKey }.toSet()
+        val calls = WhatsAppStore.allCalls(context).associateBy { it.clientKey }
+        val trackingOn = WhatsAppTracking.isEnabled(context)
+        val access = WhatsAppTracking.hasNotificationAccess(context)
 
         val updates = mutableMapOf<String, String>()
         var uploaded = 0
         var failure: Throwable? = null
         for ((name, r) in pending) {
             val file = File(r.path)
-            val drop = when {
-                now - r.firstSeen > MAX_RETRY_MS -> "not uploaded within 7 days"
-                r.clientKey in queued -> continue  // call not on the server yet
-                state.need[r.clientKey] == false -> "server doesn't want a recording"
-                !file.isFile -> "file is gone"
-                else -> null
+            val call = calls[r.clientKey]?.let { c ->
+                WaCallCandidate(
+                    clientKey = c.clientKey, contact = c.contact, phone = c.phone, direction = c.direction,
+                    startedAt = c.startedAt, connectedAt = c.connectedAt, durationSec = c.durationSec,
+                    hasRecording = true, cubeOnly = c.source == WhatsAppStore.SOURCE_CUBE,
+                )
             }
-            if (drop != null) {
-                updates[name] = WhatsAppStore.RECORDING_DROPPED
-                Log.i(TAG, "Dropping $name: $drop")
-                continue
+            val decision = CubeUploadPolicy.decide(
+                state = r.state, firstSeen = r.firstSeen, call = call,
+                trackingOn = trackingOn, notificationAccess = access,
+                callQueued = r.clientKey in queued, serverWants = state.need[r.clientKey],
+                fileExists = file.isFile, now = now,
+            )
+            when (decision) {
+                CubeUpload.Upload -> Unit
+                CubeUpload.Skip, is CubeUpload.Hold -> continue
+                is CubeUpload.Withhold -> {
+                    updates[name] = WhatsAppStore.RECORDING_WITHHELD
+                    Log.i(TAG, "Not uploading $name: ${decision.reason}")
+                    continue
+                }
+                is CubeUpload.Drop -> {
+                    updates[name] = WhatsAppStore.RECORDING_DROPPED
+                    Log.i(TAG, "Dropping $name: ${decision.reason}")
+                    continue
+                }
             }
-            val result = ApiClient.uploadWhatsAppRecording(context, deviceId, r.clientKey, file)
+            val result = try {
+                CubeSnapshots.use(file, snapshots, CubeSnapshots.needsSnapshot(file.lastModified(), now)) {
+                    ApiClient.uploadWhatsAppRecording(context, deviceId, r.clientKey, it)
+                }
+            } catch (e: java.io.IOException) {
+                Result.failure(e)  // couldn't copy the snapshot: retry next run
+            }
             val e = result.exceptionOrNull()
             when {
                 e == null -> {
