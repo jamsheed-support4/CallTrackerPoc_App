@@ -14,6 +14,12 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Optional: phone number for WhatsApp calls with a saved contact. -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />
+
+    <!-- Android 11+ package visibility: lets the heartbeat report whether Cube ACR is installed. -->
+    <queries>
+        <package android:name="com.catalinagroup.callrecorder" />
+    </queries>
+
     <application
         android:requestLegacyExternalStorage="true"
         android:allowBackup="false"

@@ -160,9 +160,7 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
         contactsBlocked = !granted && activity != null &&
             !ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.READ_CONTACTS)
         if (granted) WhatsAppTracking.setContactsSkipped(context, false)
-        recheck++
-        // Tell the server right away (contacts_permission); best effort.
-        scope.launch { ApiClient.heartbeat(context) }
+        recheck++  // re-check also sends a heartbeat (contacts_permission)
     }
 
     // Contacts is the next step after the call log: asked right away (once), unless skipped.
@@ -236,6 +234,10 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
         WhatsAppTracking.ensureListenerBound(context)
         val s = checkSetupStatus(context)
         status = s
+        // Every resume (back from a permission dialog or Settings screen) and every
+        // re-check: tell the server right away, so device_status on the dashboard is
+        // current. Best effort; a failure is ignored.
+        if (ApiClient.getToken(context) != null) scope.launch { ApiClient.heartbeat(context) }
         // Phones set up before contacts was a step: ask once when Setup opens.
         if (s.callLog && !s.contacts && !s.contactsSkipped && WhatsAppTracking.takeContactsAutoAsk(context)) {
             contactsLauncher.launch(Manifest.permission.READ_CONTACTS)
@@ -376,9 +378,7 @@ fun SetupScreen(resumeTick: Int, onDone: () -> Unit) {
                     onOpenAppInfo = { WhatsAppTracking.openAppInfo(context) },
                     onRecordingToggle = { on ->
                         WhatsAppRecordings.setEnabled(context, on)
-                        recheck++
-                        // Tell the server right away (whatsapp_recording); best effort.
-                        scope.launch { ApiClient.heartbeat(context) }
+                        recheck++  // re-check also sends a heartbeat (whatsapp_recording)
                     },
                     cubeFolderMessage = cubeFolderMessage,
                     onChangeCubeFolder = {

@@ -448,7 +448,7 @@ object ApiClient {
     }
 
     // Tells the backend this phone is alive, with the current recording_sources
-    // (full object every time: the server replaces its stored copy).
+    // (full object every time: the server replaces its stored copy) and device_status.
     // Never throws — callers just log a failure and carry on.
     suspend fun heartbeat(context: Context): Result<Unit> = withContext(Dispatchers.IO) {
         try {
@@ -457,6 +457,8 @@ object ApiClient {
                 .put("recording_sources", RecordingSources.json(context))
                 // Without it WhatsApp calls with saved contacts have no number.
                 .put("contacts_permission", com.example.calltrackerpoc.whatsapp.WhatsAppTracking.hasContactsPermission(context))
+                // App/OS/device info and every permission/setting, for the dashboard.
+                .put("device_status", DeviceStatus.json(context))
             val request = Request.Builder()
                 .url("$BASE_URL/sync/heartbeat")
                 .addHeader("Authorization", "Bearer $token")
